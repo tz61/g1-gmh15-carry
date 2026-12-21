@@ -27,7 +27,9 @@ G1 (it has no internet, so clone through the Mac; run this on the Mac):
 mac/g1_git clone
 ```
 
-Then on the G1. The zip is only needed if the SDK is not in `~/gmh15` yet:
+Then on the G1. The zip is only needed if the SDK is not in `~/gmh15` yet. The PaXini DexHandSDK is not in this repo:
+download "SDK for Ubuntu22.04 aarch64.zip" from https://paxini.com/us/developer with the serial number of a hand (on the
+hand, or `getDeviceSN` in the SDK), and copy it to the G1:
 
 ```bash
 ~/paxini_gmh15_ctrl/g1/setup.sh ~/"SDK for Ubuntu22.04 aarch64.zip"

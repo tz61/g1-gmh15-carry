@@ -5,9 +5,9 @@ set -u
 
 tty_flag=-T
 [ "${1:-console}" = console ] && tty_flag=-t
-remote="python3 ~/paxini_gmh15_ctrl/hands.py"
+remote="python3 ~/paxini_gmh15_ctrl/g1/hands.py"
 for a in "$@"; do remote+=" $(printf %q "$a")"; done      # quoted again for the remote shell
 ssh "$tty_flag" "${opts[@]}" "unitree@$host" "$remote"
 code=$?
-[ $code -ne 255 ] || echo "Lost the connection to the G1. The hands stay as they are; run ./hands again to continue." >&2
+[ $code -ne 255 ] || echo "Lost the connection to the G1. The hands stay as they are; run mac/hands again to continue." >&2
 exit $code

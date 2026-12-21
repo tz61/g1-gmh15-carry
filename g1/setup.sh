@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run on the G1: ./setup_g1.sh ["SDK for Ubuntu22.04 aarch64.zip"]
+# Run on the G1: ./setup.sh ["SDK for Ubuntu22.04 aarch64.zip"]
 # Unpacks the PaXini SDK into ~/gmh15 (no system install) and installs the driver for the RS485 adapter.
 set -euo pipefail
 cd "$(dirname "$(realpath "$0")")"

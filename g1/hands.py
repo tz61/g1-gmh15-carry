@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Command line for both GMH15 hands. Runs on the G1; on the Mac use ./hands with the same arguments.
+"""Command line for both GMH15 hands. Runs on the G1; on the Mac use mac/hands with the same arguments.
 
     hands.py start [--dry]     start both controllers (connect only, no motion)
     hands.py status            show the state, no motion

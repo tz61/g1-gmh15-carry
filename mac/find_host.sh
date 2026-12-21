@@ -1,4 +1,4 @@
-# Sourced by ./hands and ./g1_git: sets ssh options and $host, the first reachable address in the hosts file.
+# Sourced by hands and g1_git: sets ssh options and $host, the first reachable address in the hosts file.
 here="$(cd "$(dirname "$0")" && pwd)"
 opts=(-o BatchMode=yes -o ConnectTimeout=3 -o ServerAliveInterval=2 -o ServerAliveCountMax=3)
 host="${G1_HOST:-}"

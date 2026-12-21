@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run on the Mac: ./g1_git clone | pull | push
+# Run on the Mac: mac/g1_git clone | pull | push
 # Runs git on the G1 with the G1's own key. The G1 has no internet, so GitHub is forwarded through the Mac.
 set -eu
 . "$(dirname "$0")/find_host.sh"
@@ -8,7 +8,7 @@ case "${1:-}" in
   clone) cmd="git clone $repo ~/paxini_gmh15_ctrl" ;;
   pull)  cmd="git -C ~/paxini_gmh15_ctrl pull --ff-only" ;;
   push)  cmd="git -C ~/paxini_gmh15_ctrl push" ;;
-  *) echo "usage: ./g1_git clone|pull|push" >&2; exit 1 ;;
+  *) echo "usage: mac/g1_git clone|pull|push" >&2; exit 1 ;;
 esac
 ssh "${opts[@]}" -o ExitOnForwardFailure=yes -R 127.0.0.1:22443:github.com:22 "unitree@$host" \
   "export GIT_SSH_COMMAND='ssh -o BatchMode=yes -o HostName=127.0.0.1 -o Port=22443 -o HostKeyAlias=github.com -o IdentitiesOnly=yes -i ~/.ssh/id_rsa'; $cmd"

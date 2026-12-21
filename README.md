@@ -62,6 +62,7 @@ Record (any time after `start`; the robot keeps recording when the Mac disconnec
 ```bash
 mac/record start [name]
 mac/record stop            # also copies the record to records/ on the Mac
+mac/record view            # opens the latest one as a page with a time slider
 ```
 
 One folder per record: `robot.csv` (100 Hz: all 29 joints with angle, speed, torque, temperatures, voltage and command, both

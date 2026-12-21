@@ -63,7 +63,11 @@ Record (any time after `start`; the robot keeps recording when the Mac disconnec
 mac/record start [name]
 mac/record stop            # also copies the record to records/ on the Mac
 mac/record view            # opens the latest one as a page with a time slider
+mac/record replay          # replays its motion in MuJoCo; --video writes replay.mp4 instead
 ```
+
+`replay` needs MuJoCo and a G1 model (`MUJOCO_BIN`, `G1_MODEL`; by default from `~/g1-hardware`) and the hand model from the
+SDK's deb, `usr/share/dexhandsdk/config/force_ctl/DexH15_*_urdf_C/DexH15_*_urdf`, copied to `models/hand/`.
 
 One folder per record: `robot.csv` (100 Hz: all 29 joints with angle, speed, torque, temperatures, voltage and command, both
 IMUs, odometry, battery, mode, remote), `left_hand.csv` and `right_hand.csv` (30 Hz: 327 tactile points, force and temperature

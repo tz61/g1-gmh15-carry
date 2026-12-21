@@ -3,8 +3,16 @@
 #   mac/record start [name]
 #   mac/record stop          ends the record and copies it to records/ here
 #   mac/record get NAME      copies an older one, see: mac/record list
+#   mac/record replay [NAME] [--video]   replays the motion in MuJoCo, or writes it to replay.mp4 (works without the G1)
 #   mac/record view [NAME]   opens a copied one in the browser, the latest if no name is given (works without the G1)
 set -eu
+if [ "${1:-}" = replay ]; then
+  records="$(cd "$(dirname "$0")/.." && pwd)/records"
+  shift; name=""; case "${1:-}" in ""|--*) ;; *) name="$1"; shift ;; esac
+  bin="${MUJOCO_BIN:-$HOME/g1-hardware/.venv/bin}"
+  py="$bin/mjpython"; case "$*" in *--video*) py="$bin/python" ;; esac
+  exec "$py" "$(dirname "$0")/replay.py" "$records/${name:-$(ls "$records" | tail -1)}" "$@"
+fi
 if [ "${1:-}" = view ]; then
   records="$(cd "$(dirname "$0")/.." && pwd)/records"
   name="${2:-$(ls "$records" | tail -1)}"
@@ -29,5 +37,5 @@ case "${1:-}" in
     fetch "$(ssh "${opts[@]}" "unitree@$host" "cat ~/$g1/run/last_record")" ;;
   get)  fetch "${2:?name of the record, see: mac/record list}" ;;
   list) ssh "${opts[@]}" "unitree@$host" "du -sh ~/$g1/records/* 2>/dev/null | sed 's#/.*/##'" ;;
-  *) echo "usage: mac/record start [name] | stop | list | get NAME | view [NAME]" >&2; exit 1 ;;
+  *) echo "usage: mac/record start [name] | stop | list | get NAME | view [NAME] | replay [NAME] [--video]" >&2; exit 1 ;;
 esac

@@ -32,6 +32,9 @@ OPEN = [0.0] * N
 # Order: index 2, middle 2, ring 2, pinky 2, thumb swing, thumb bend 2
 LO = [0.0] * 8 + [-500.0, 0.0, 0.0]
 HI = [1000.0] * 8 + [500.0, 1000.0, 1000.0]
+FINGERS = ("index", "middle", "ring", "pinky", "thumb")
+JOINTS = ("index_1", "index_2", "middle_1", "middle_2", "ring_1", "ring_2", "pinky_1", "pinky_2", "thumb_swing", "thumb_1", "thumb_2")
+TAXELS = (50, 50, 50, 50, 127)      # sensing points per finger, in the order the SDK returns them
 FAIL_LIMIT = 15        # consecutive failures (about 0.5 s) before "fault"
 CLOSED_EPS = 50.0      # any joint command above this means the hand may be holding something
 
@@ -164,6 +167,15 @@ class RealHand:
                 "temperature": [round(t.temperature, 1) for t in self.h.getTemperature(self.addr)],
                 "force_z": [p.z for p in self.h.getFingerResultantForce(self.addr)]}
 
+    def sample(self, joints):
+        """One row for the record: joints, motor position/current/velocity, temperatures, force per finger, taxels."""
+        h, a = self.h, self.addr
+        total, points, temps = h.getAllTactileData(a)
+        pos, (_, cur), (_, vel) = h.getMotorPosition(a), h.getMotorActualCurrent(a), h.getMotorActualVelocity(a)
+        q = (self.joints() if joints else None) or [None] * N
+        return (q, self._limits(pos, "pos") + self._limits(cur, "current") + self._limits(vel, "speed")
+                + [round(t.temperature, 1) for t in temps], [v for p in total for v in (p.x, p.y, p.z)], [v for p in points for v in (p.x, p.y, p.z)])
+
     def disconnect(self):
         return self.h.disconnectUsb() if self.usb else self.h.disconnectModbus()
 
@@ -215,6 +227,9 @@ class DryHand:
     def joints(self):
         return None if os.path.exists(self.break_file.replace(".break", ".nojoints")) else list(self.q)
 
+    def sample(self, joints):
+        return list(self.q), [0] * 21 + [25.0] * 5, [0] * 15, [0] * 3 * sum(TAXELS)
+
     def sensors(self):
         return {"motor_current": [0] * 7, "temperature": [25.0] * 5, "force_z": [0] * 5}
 
@@ -239,6 +254,7 @@ class Controller:
         else:
             self.forget_last()
         self.t_hold = self.t_monitor = self.t_reconnect = 0.0
+        self.record, self.rows, self.missed, self.t_flush = None, 0, 0, 0.0
 
     # ---- last command that worked, kept in a file for a restart after a crash
     def last_file(self):
@@ -311,6 +327,46 @@ class Controller:
         self.plan = ramp(self.cmd, target, seconds)
         self.pose, self.fraction = req.get("name", "custom"), fraction
 
+    def do_record(self, req):
+        """Write a row per tick to a new CSV file, until record_stop."""
+        if self.record:
+            raise RuntimeError("already recording")
+        _, _, total, points = self.hand.sample(False)
+        if len(total) != 15 or len(points) != 3 * sum(TAXELS):
+            raise RuntimeError(f"unexpected tactile data: {len(total)} and {len(points)} values")
+        head = ["time", "mono", "read_ms", "state", "pose", "fraction", "hand_status"] + [f"cmd_{j}" for j in JOINTS] + [f"q_{j}" for j in JOINTS]
+        head += [f"motor{i}_{k}" for k in ("pos", "current", "velocity") for i in range(1, 8)] + [f"temp_{f}" for f in FINGERS]
+        head += [f"force_{f}_{c}" for f in FINGERS for c in "xyz"]
+        head += [f"tac_{f}_{i:03d}_{c}" for f, n in zip(FINGERS, TAXELS) for i in range(n) for c in "xyz"]
+        self.record = open(req["file"], "x")
+        self.record.write(",".join(head) + "\n")
+        self.rows = self.missed = 0
+
+    def do_record_stop(self, _):
+        if self.record:
+            self.record.close()
+            self.record = None
+
+    def write_row(self, now):
+        t = time.perf_counter()
+        try:
+            q, motors, total, points = self.hand.sample(self.on)
+        except Exception:
+            self.missed += 1
+            return
+        ms = (time.perf_counter() - t) * 1000
+        row = [f"{time.time():.6f}", f"{now:.6f}", f"{ms:.1f}", self.state(), self.pose or "", self.fraction, self.measured.get("hand_status", "")]
+        row += [round(v, 1) for v in self.cmd] + ["" if v is None else round(v, 1) for v in q] + motors + total + points
+        try:
+            self.record.write(",".join(map(str, row)) + "\n")
+            self.rows += 1
+            if now - self.t_flush > 1:
+                self.record.flush()
+                self.t_flush = now
+        except OSError as e:           # disk full: give up the record, never the hand
+            print("record stopped:", e, flush=True)
+            self.record = None
+
     def do_stop(self, _):
         if self.closed():
             raise RuntimeError("hand is closed, stopping would let go. Run open first")
@@ -318,6 +374,7 @@ class Controller:
             self.hand.disable()
             self.on = False
             self.forget_last()
+        self.do_record_stop(None)
         self.running = False
 
     # ---- periodic work
@@ -363,6 +420,8 @@ class Controller:
                 if self.fails == FAIL_LIMIT:
                     self.plan = []      # stay here; do not resume the motion after recovery
                     print("communication lost:", why, flush=True)
+        if self.record and self.fails < FAIL_LIMIT:
+            self.write_row(now)
         if self.fails < FAIL_LIMIT and now - self.t_monitor >= 0.5:
             self.t_monitor = now
             try:
@@ -376,7 +435,8 @@ class Controller:
     def snapshot(self):
         return {"side": self.side, "state": self.state(), "pose": self.pose, "fraction": self.fraction,
                 "command": [round(v) for v in self.cmd], "error": self.error, "port": self.hand.port,
-                "link": self.hand.link, "serial": self.hand.serial, "pid": os.getpid(), **self.measured}
+                "link": self.hand.link, "serial": self.hand.serial, "pid": os.getpid(),
+                "recording": bool(self.record), "rows": self.rows, "missed": self.missed, **self.measured}
 
     def handle(self, conn):
         conn.settimeout(0.2)

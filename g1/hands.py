@@ -10,6 +10,8 @@
     hands.py lift              from there 13 cm straight up; both hold until the next command, in R1+X or R1+Y mode
     hands.py lower             arms down to the sides, the stock controller has them again; hands must be open
     hands.py stop              with open hands and lowered arms: disable the motors and quit the controllers
+    hands.py record start [name]   record the robot and both hands to records/<time>_<name>/
+    hands.py record stop           end the record
     hands.py console           keyboard console (default)
     hands.py log               controller logs
 
@@ -19,7 +21,9 @@
 import argparse
 import json
 import os
+import re
 import select
+import signal
 import socket
 import subprocess
 import sys
@@ -30,6 +34,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 RUN_DIR = os.environ.get("HANDS_RUN_DIR", os.path.join(HERE, "run"))
+REC_DIR = os.environ.get("HANDS_RECORD_DIR", os.path.join(HERE, "records"))
 SDK_HOME = os.environ.get("GMH15_HOME", os.path.expanduser("~/gmh15"))
 NAME = {"left": "LEFT ", "right": "RIGHT"}
 STATE = {"connected": "connected, not homed", "ready": "open, ready", "moving": "moving", "holding": "HOLDING",
@@ -122,6 +127,97 @@ def describe_arms(r, cfg):
     return line + (f"\n      ! {r['error']}" if r.get("error") else "")
 
 
+def alive(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+def recording():
+    """The running record {dir, pid, start, sides}, or None."""
+    try:
+        with open(os.path.join(RUN_DIR, "record.json")) as f:
+            r = json.load(f)
+        return r if alive(r["pid"]) else None
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def count_rows(path):
+    with open(path, "rb") as f:
+        return max(0, sum(chunk.count(b"\n") for chunk in iter(lambda: f.read(1 << 20), b"")) - 1)
+
+
+def do_record_start(cfg, name="", dry=False):
+    if recording():
+        return False, "already recording: " + recording()["dir"]
+    if name and not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", name):
+        return False, "use only letters, digits, - and _ in the name"
+    binary = os.path.join(HERE, "build", "robot_log")
+    if not os.path.exists(binary):
+        return False, "robot_log is not built, run setup.sh"
+    os.makedirs(RUN_DIR, exist_ok=True)
+    folder = os.path.join(REC_DIR, time.strftime("%Y%m%d_%H%M%S") + (f"_{name}" if name else ""))
+    os.makedirs(folder)
+    with open(os.path.join(RUN_DIR, "record.log"), "a") as log:
+        p = subprocess.Popen([binary, os.path.join(folder, "robot.csv"), str(cfg["record_hz"]), "--dry" if dry else cfg["interface"]],
+                             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    end = time.monotonic() + 7
+    while not (os.path.exists(folder + "/robot.csv") and os.path.getsize(folder + "/robot.csv")):
+        if p.poll() is not None or time.monotonic() > end:
+            p.terminate()
+            return False, f"the robot recorder did not start: {log_tail('record', 1).strip()}"
+        time.sleep(0.1)
+    both = ("left", "right")
+    replies = dict(zip(both, ThreadPoolExecutor(2).map(lambda s: ask(s, {"op": "record", "file": f"{folder}/{s}_hand.csv"}), both)))
+    got = [s for s in both if replies[s]["ok"]]
+    info = {"dir": folder, "pid": p.pid, "start": time.time(), "sides": got}
+    with open(os.path.join(RUN_DIR, "record.json"), "w") as f:
+        json.dump(info, f)
+    meta = {"start": time.strftime("%F %T %z"), "name": name, "robot_hz": cfg["record_hz"], "config": cfg,
+            "hands": {s: replies[s].get("serial") if s in got else f"not recorded: {replies[s]['why']}" for s in both},
+            "units": {"robot": "rad, rad/s, Nm, C, V; battery_current mA, battery_voltage mV", "hand force_*": "0.1 N, z is the normal force",
+                      "hand cmd_*, q_*": "0-1000 of the range, thumb_swing -500-500", "hand tac_*, motor*": "raw SDK values"},
+            "time": "time: wall clock of the G1 in s since 1970; mono: its monotonic clock, the same in all files"}
+    with open(folder + "/meta.json", "w") as f:
+        json.dump(meta, f, indent=1)
+    lost = [f"{s} hand not recorded: {replies[s]['why']}" for s in both if s not in got]
+    return True, "; ".join(lost)
+
+
+def do_record_stop():
+    r = recording()
+    if not r:
+        return False, "not recording"
+    replies = {s: ask(s, {"op": "record_stop"}) for s in r["sides"]}
+    os.kill(r["pid"], signal.SIGTERM)
+    end = time.monotonic() + 5
+    while alive(r["pid"]) and time.monotonic() < end:
+        time.sleep(0.05)
+    os.remove(os.path.join(RUN_DIR, "record.json"))
+    seconds, folder = time.time() - r["start"], r["dir"]
+    rows = {n: count_rows(f"{folder}/{n}.csv") for n in ["robot"] + [f"{s}_hand" for s in r["sides"]]}
+    with open(folder + "/meta.json") as f:
+        meta = json.load(f)
+    meta.update(stop=time.strftime("%F %T %z"), seconds=round(seconds, 1), rows=rows, missed={s: x.get("missed") for s, x in replies.items()})
+    with open(folder + "/meta.json", "w") as f:
+        json.dump(meta, f, indent=1)
+    with open(os.path.join(RUN_DIR, "last_record"), "w") as f:
+        f.write(os.path.basename(folder) + "\n")
+    size = sum(e.stat().st_size for e in os.scandir(folder)) / 1e6
+    print(f"recorded {seconds:.1f} s, {size:.1f} MB: {folder}")
+    for n, k in rows.items():
+        print(f"  {n + '.csv':15s} {k} rows, {k / max(seconds, 0.1):.0f} per second")
+    return True, ""
+
+
+def describe_record():
+    r = recording()
+    return [f"REC    {time.time() - r['start']:.0f} s  {os.path.basename(r['dir'])}  (robot{''.join(f', {s} hand' for s in r['sides'])})"] if r else []
+
+
 def do_grip(sides, cfg, name=None, fraction=1.0, seconds=None):
     name = name or cfg["default_pose"]
     if name not in cfg["poses"]:
@@ -140,6 +236,8 @@ def do_init(sides):
 
 
 def do_stop(sides):
+    if recording():
+        return False, "a record is running, end it first: record stop"
     up = [s for s in sides if ask(s, {"op": "status"})["state"] != "down"]
     if up:                                     # check the hands before stopping anything
         ok, why = act(up, {"op": "status"}, ("connected", "ready"))
@@ -219,7 +317,7 @@ def describe(r):
 
 
 KEYS = ["hands:  g grip   o open (then y if holding)   ] tighter   [ looser   i home (then y)",
-        "arms:   u low point   l lift 13 cm   d down to the sides (then y each)   q quit, everything stays as it is"]
+        "arms:   u low point   l lift 13 cm   d down to the sides (then y each)   r record start/stop   q quit"]
 
 
 def console(sides, cfg):
@@ -233,7 +331,7 @@ def console(sides, cfg):
             replies = ask_all(sides, {"op": "status"})
             if confirm and time.monotonic() > confirm[1]:
                 confirm, msg = None, "cancelled"
-            lines = ["G1 + GMH15", *KEYS, ""] + describe_arms(ask_arms("status"), cfg).split("\n")
+            lines = ["G1 + GMH15", *KEYS, ""] + describe_arms(ask_arms("status"), cfg).split("\n") + describe_record()
             for r in replies:
                 lines += describe(r).split("\n")
             lines += ["", f"closing {fraction:.2f}   {msg}"]
@@ -270,6 +368,15 @@ def console(sides, cfg):
                     msg = why or "open"
             elif key == "i":
                 confirm, msg = ("init", time.monotonic() + 5), "Homing moves the fingers; hands must be empty. y = start"
+            elif key == "r":
+                if recording():
+                    termios.tcsetattr(fd, termios.TCSADRAIN, old)
+                    ok, why = do_record_stop()
+                    tty.setcbreak(fd)
+                    msg = why or "record saved"
+                else:
+                    ok, why = do_record_start(cfg)
+                    msg = why or "recording"
             elif key in "uld":
                 action, where = {"u": ("raise", "to the low point"), "l": ("lift", "to the lift point"), "d": ("lower", "down to the sides")}[key]
                 confirm, msg = (action, time.monotonic() + 5), f"The arms will go {where}, keep clear. y = start"
@@ -305,8 +412,9 @@ def wait_settled(sides, timeout=25.0):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", nargs="?", default="console",
-                    choices=["start", "status", "init", "grip", "open", "raise", "lift", "lower", "stop", "console", "log"])
-    ap.add_argument("pose", nargs="?", help="pose name for grip")
+                    choices=["start", "status", "init", "grip", "open", "raise", "lift", "lower", "stop", "record", "console", "log"])
+    ap.add_argument("pose", nargs="?", help="pose name for grip; start or stop for record")
+    ap.add_argument("name", nargs="?", default="", help="name for record start")
     ap.add_argument("--side", choices=["left", "right", "both"], default="both")
     ap.add_argument("--fraction", type=float, default=1.0)
     ap.add_argument("--dry", action="store_true", help="start without hardware")
@@ -318,9 +426,17 @@ def main():
     if args.cmd == "console":
         return console(sides, cfg)
     if args.cmd == "log":
-        for s in sides + ["arms"]:
+        for s in sides + ["arms", "record"]:
             print(f"--- {s}\n{log_tail(s)}", end="")
         return
+    if args.cmd == "record":
+        if args.pose not in ("start", "stop"):
+            sys.exit("usage: record start [name] | record stop")
+        ok, why = do_record_start(cfg, args.name, args.dry) if args.pose == "start" else do_record_stop()
+        print("\n".join(describe_record()) if ok else "FAILED: " + why)
+        if ok and why:
+            print("WARNING: " + why)
+        sys.exit(0 if ok else 1)
     ok, why = True, ""
     before = {}
     if args.cmd == "stop":
@@ -350,7 +466,7 @@ def main():
         wait_settled(sides)
     replies = ask_all(sides, {"op": "status"})
     arms = ask_arms("status")
-    print(json.dumps(replies + [{"side": "arms", **arms}]) if args.json else "\n".join([describe(r) for r in replies] + [describe_arms(arms, cfg)]))
+    print(json.dumps(replies + [{"side": "arms", **arms}]) if args.json else "\n".join([describe(r) for r in replies] + [describe_arms(arms, cfg)] + describe_record()))
     if why:
         print(("" if ok else "FAILED: ") + why)
     sys.exit(0 if ok else 1)

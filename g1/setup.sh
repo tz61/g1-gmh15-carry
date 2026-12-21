@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run on the G1: ./setup.sh ["SDK for Ubuntu22.04 aarch64.zip"]
-# Unpacks the PaXini SDK into ~/gmh15 (no system install), builds the arm controller with ~/unitree_sdk2,
+# Unpacks the PaXini SDK into ~/gmh15 (no system install), builds the arm controller and the recorder with ~/unitree_sdk2,
 # and installs the driver for the RS485 adapter.
 set -euo pipefail
 cd "$(dirname "$(realpath "$0")")"
@@ -20,9 +20,12 @@ echo "SDK ok: $sdk"
 
 u="${UNITREE_SDK2:-$HOME/unitree_sdk2}"
 mkdir -p build
-g++ -std=c++17 -O2 armd.cpp -o build/armd -I"$u/include" -I"$u/thirdparty/include" -I"$u/thirdparty/include/ddscxx" \
-  -L"$u/lib/aarch64" -L"$u/thirdparty/lib/aarch64" -lunitree_sdk2 -lddsc -lddscxx -lpthread -lrt -Wl,-rpath,"$u/thirdparty/lib/aarch64"
-echo "arm controller built"
+for p in armd robot_log; do
+  g++ -std=c++17 -O2 $p.cpp -o build/$p.new -I"$u/include" -I"$u/thirdparty/include" -I"$u/thirdparty/include/ddscxx" \
+    -L"$u/lib/aarch64" -L"$u/thirdparty/lib/aarch64" -lunitree_sdk2 -lddsc -lddscxx -lpthread -lrt -Wl,-rpath,"$u/thirdparty/lib/aarch64"
+  mv build/$p.new build/$p           # a running one is not disturbed
+done
+echo "arm controller and robot recorder built"
 
 if modinfo pl2303 >/dev/null 2>&1; then
   echo "pl2303 driver ok"

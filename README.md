@@ -49,6 +49,17 @@ mac/hands          # console: g grip, o open, u low point, l lift, d down to the
 mac/hands stop     # when done: hands open, arms down
 ```
 
+Record (any time after `start`; the robot keeps recording when the Mac disconnects):
+
+```bash
+mac/record start [name]
+mac/record stop            # also copies the record to records/ on the Mac
+```
+
+One folder per record: `robot.csv` (100 Hz: all 29 joints with angle, speed, torque, temperatures, voltage and command, both
+IMUs, odometry, battery, mode, remote), `left_hand.csv` and `right_hand.csv` (30 Hz: 327 tactile points, force and temperature
+per finger, joints, motors), `meta.json` (units, rows). The column `time` is the same clock in all files.
+
 Arms and hands keep their pose when the console is closed or the Mac disconnects. L2+B on the gamepad (damping) also
 releases the arms.
 Hand pose, current limit (grip force), arm path and lift point are in `g1/config.json`; restart with `stop` and `start` after changing

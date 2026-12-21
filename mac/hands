@@ -4,7 +4,7 @@ set -u
 . "$(dirname "$0")/find_host.sh"
 
 tty_flag=-t                                              # the console needs a terminal, the other commands do not
-for a in "$@"; do case "$a" in start|status|init|grip|open|raise|lift|lower|stop|log) tty_flag=-T ;; esac; done
+for a in "$@"; do case "$a" in start|status|init|grip|open|raise|lift|lower|stop|record|log) tty_flag=-T ;; esac; done
 remote="python3 ~/paxini_gmh15_ctrl/g1/hands.py"
 for a in "$@"; do remote+=" $(printf %q "$a")"; done      # quoted again for the remote shell
 ssh "$tty_flag" "${opts[@]}" "unitree@$host" "$remote"

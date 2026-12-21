@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Record all G1 joints, IMUs, battery and both hands (tactile, temperature, joints, currents). Run on the Mac.
+#   mac/record start [name]
+#   mac/record stop          ends the record and copies it to records/ here
+#   mac/record get NAME      copies an older one, see: mac/record list
+set -eu
+. "$(dirname "$0")/find_host.sh"
+export G1_HOST="$host"
+g1=paxini_gmh15_ctrl/g1
+
+fetch() {
+  mkdir -p "$here/../records"
+  ssh "${opts[@]}" "unitree@$host" "tar -C ~/$g1/records -czf - $(printf %q "$1")" | tar -xzf - -C "$here/../records"
+  echo "copied to $(cd "$here/../records" && pwd)/$1"
+}
+
+case "${1:-}" in
+  start) "$here/hands" record start ${2:+"$2"} ;;
+  stop)
+    "$here/hands" record stop
+    fetch "$(ssh "${opts[@]}" "unitree@$host" "cat ~/$g1/run/last_record")" ;;
+  get)  fetch "${2:?name of the record, see: mac/record list}" ;;
+  list) ssh "${opts[@]}" "unitree@$host" "du -sh ~/$g1/records/* 2>/dev/null | sed 's#/.*/##'" ;;
+  *) echo "usage: mac/record start [name] | stop | list | get NAME" >&2; exit 1 ;;
+esac

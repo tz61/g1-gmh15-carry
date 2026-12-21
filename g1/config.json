@@ -1,5 +1,6 @@
 {
   "interface": "enP8p1s0",
+  "record_hz": 100,
   "speed": 300,
   "current": 500,
   "close_seconds": 3.0,

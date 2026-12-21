@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Full flow in dry-run mode: no hands, no robot, no serial ports. About 50 s."""
+"""Full flow in dry-run mode: no hands, no robot, no serial ports. About 60 s."""
 import json
 import os
 import pty
@@ -11,9 +11,9 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 RUN = tempfile.mkdtemp(prefix="hands_test_")
-ENV = {**os.environ, "HANDS_RUN_DIR": RUN}
+ENV = {**os.environ, "HANDS_RUN_DIR": RUN, "HANDS_RECORD_DIR": RUN + "/records"}
 sys.path.insert(0, ROOT)
-os.environ["HANDS_RUN_DIR"] = RUN
+os.environ.update(HANDS_RUN_DIR=RUN, HANDS_RECORD_DIR=RUN + "/records")
 import hands  # noqa: E402
 import handd  # noqa: E402
 
@@ -136,6 +136,9 @@ try:
     con.wait(timeout=5)
     check("hands keep holding after the console is cut off", st()["state"] == st("right")["state"] == "holding", st())
 
+    code, out = run("record", "start", "test-1", "--dry")
+    check("record starts", code == 0 and "REC" in out and "WARNING" not in out, out)
+    check("no second record, no bad name", run("record", "start", "--dry")[0] == 1 and hands.do_record_start(CFG, "../x", True)[0] is False)
     code, out = run("lift")
     check("lift refused from the sides", code == 1 and hands.ask_arms("status")["state"] == "off", out)
     code, out = run("raise")
@@ -150,6 +153,20 @@ try:
     check("arms refuse to go down while the hands are closed", code == 1 and hands.ask_arms("status")["state"] == "holding", out)
     check("open", run("open")[0] == 0 and all(max(st(s)["command"]) == 0 and st(s)["state"] == "ready" for s in BOTH))
     check("stop refused while the arms are up", run("stop")[0] == 1 and st()["state"] == "ready")
+    check("stop refused while recording", "record" in run("stop")[1] and st()["state"] == "ready")
+    code, out = run("record", "stop")
+    check("record stops", code == 0 and "REC" not in run("status")[1], out)
+    import csv
+    folder = hands.REC_DIR + "/" + open(RUN + "/last_record").read().strip()
+    meta = json.load(open(folder + "/meta.json"))
+    for name, hz, columns in (("robot", 100, 11 + 28 + 11 + 29 * 12), ("left_hand", 30, 7 + 22 + 26 + 15 + 981), ("right_hand", 30, 7 + 22 + 26 + 15 + 981)):
+        rows = list(csv.reader(open(f"{folder}/{name}.csv")))
+        times = [float(r[1]) for r in rows[1:]]
+        rate = (len(times) - 1) / (times[-1] - times[0])
+        check(f"{name}.csv: {columns} columns, {rate:.0f} per second", all(len(r) == columns for r in rows) and len(set(rows[0])) == columns
+              and abs(rate - hz) < 0.1 * hz and meta["rows"][name] == len(times), (len(rows), len(rows[0]), rate, meta["rows"]))
+    rows = list(csv.DictReader(open(folder + "/left_hand.csv")))
+    check("the record has the hand opening", {r["state"] for r in rows} >= {"holding", "moving", "ready"} and float(rows[0]["q_index_1"]) > 500 > 1 > float(rows[-1]["q_index_1"]))
     code, out = run("lower")
     check("arms go down", code == 0 and hands.ask_arms("status")["state"] == "off", out)
     code, out = run("stop")

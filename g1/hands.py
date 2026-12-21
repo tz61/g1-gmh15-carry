@@ -169,11 +169,12 @@ def do_record_start(cfg, name="", dry=False):
         if p.poll() is not None or time.monotonic() > end:
             p.terminate()
             return False, f"the robot recorder did not start: {log_tail('record', 1).strip()}"
-        time.sleep(0.1)
+        time.sleep(0.05)
+    started = time.time()
     both = ("left", "right")
     replies = dict(zip(both, ThreadPoolExecutor(2).map(lambda s: ask(s, {"op": "record", "file": f"{folder}/{s}_hand.csv"}), both)))
     got = [s for s in both if replies[s]["ok"]]
-    info = {"dir": folder, "pid": p.pid, "start": time.time(), "sides": got}
+    info = {"dir": folder, "pid": p.pid, "start": started, "sides": got}
     with open(os.path.join(RUN_DIR, "record.json"), "w") as f:
         json.dump(info, f)
     meta = {"start": time.strftime("%F %T %z"), "name": name, "robot_hz": cfg["record_hz"], "config": cfg,
@@ -193,11 +194,11 @@ def do_record_stop():
         return False, "not recording"
     replies = {s: ask(s, {"op": "record_stop"}) for s in r["sides"]}
     os.kill(r["pid"], signal.SIGTERM)
-    end = time.monotonic() + 5
+    seconds, end = time.time() - r["start"], time.monotonic() + 5
     while alive(r["pid"]) and time.monotonic() < end:
         time.sleep(0.05)
     os.remove(os.path.join(RUN_DIR, "record.json"))
-    seconds, folder = time.time() - r["start"], r["dir"]
+    folder = r["dir"]
     rows = {n: count_rows(f"{folder}/{n}.csv") for n in ["robot"] + [f"{s}_hand" for s in r["sides"]]}
     with open(folder + "/meta.json") as f:
         meta = json.load(f)

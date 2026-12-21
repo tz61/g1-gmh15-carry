@@ -1,5 +1,6 @@
 run/
-records/
+records/*/replay.mp4
+records/*/view.html
 __pycache__/
 *.pyc
 .DS_Store

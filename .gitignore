@@ -1,5 +1,5 @@
 run/
-records/*/replay.mp4
+records/*/*.mp4
 records/*/view.html
 __pycache__/
 *.pyc
@@ -7,3 +7,4 @@ __pycache__/
 *.ko
 build/
 models/
+g1/records/

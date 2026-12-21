@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Full flow in dry-run mode: no hands, no serial ports. About 30 s."""
+"""Full flow in dry-run mode: no hands, no robot, no serial ports. About 50 s."""
 import json
 import os
 import pty
@@ -135,13 +135,19 @@ try:
     con.wait(timeout=5)
     check("hands keep holding after the console is cut off", st()["state"] == st("right")["state"] == "holding", st())
 
+    code, out = run("raise")
+    check("arms go up while the hands hold", code == 0 and hands.ask_arms("status")["state"] == "holding", out)
+    code, out = run("lower")
+    check("arms refuse to go down while the hands are closed", code == 1 and hands.ask_arms("status")["state"] == "holding", out)
     check("open", run("open")[0] == 0 and all(max(st(s)["command"]) == 0 and st(s)["state"] == "ready" for s in BOTH))
+    check("stop refused while the arms are up", run("stop")[0] == 1 and st()["state"] == "ready")
+    code, out = run("lower")
+    check("arms go down", code == 0 and hands.ask_arms("status")["state"] == "off", out)
     code, out = run("stop")
     check("stop works when open, motors off", code == 0 and not json.load(open(f"{RUN}/left.dry.json"))[1]
           and all(st(s)["state"] == "down" for s in BOTH), out)
 finally:
-    for s in BOTH:
-        pid = st(s).get("pid")
+    for pid in [st(s).get("pid") for s in BOTH] + [hands.ask_arms("status").get("pid")]:
         if pid:
             os.kill(pid, signal.SIGKILL)
 print("\nall passed" if not failed else f"\n{failed} failed")

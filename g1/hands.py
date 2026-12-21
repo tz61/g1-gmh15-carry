@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Command line for both GMH15 hands. Runs on the G1; on the Mac use mac/hands with the same arguments.
+"""Command line for both GMH15 hands and the G1's arms. Runs on the G1; on the Mac use mac/hands with the same arguments.
 
-    hands.py start [--dry]     start both controllers (connect only, no motion)
+    hands.py start [--dry]     start the hand and arm controllers (connect only, no motion)
     hands.py status            show the state, no motion
     hands.py init              home and enable, fingers move; once after every hand power-up
     hands.py grip [pose]       close and keep holding; default pose is in config.json
     hands.py open              let go
-    hands.py stop              with open hands: disable the motors and quit the controllers
+    hands.py raise             raise both arms, palms up, and hold; the robot must stand in R1+X or R1+Y mode
+    hands.py lower             arms back down, then the stock controller has them again; hands must be open
+    hands.py stop              with open hands and lowered arms: disable the motors and quit the controllers
     hands.py console           keyboard console (default)
     hands.py log               controller logs
 
@@ -77,6 +79,42 @@ def act(sides, req, allowed):
 MOVABLE = ("ready", "holding", "moving")
 
 
+def ask_arms(line, timeout=5.0):
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(os.path.join(RUN_DIR, "arms.sock"))
+            s.sendall((line + "\n").encode())
+            data = b""
+            while not data.endswith(b"\n"):
+                part = s.recv(65536)
+                if not part:
+                    break
+                data += part
+        return json.loads(data)
+    except (FileNotFoundError, ConnectionRefusedError):
+        return {"ok": False, "state": "down", "why": "arm controller not running, run start first"}
+    except (OSError, ValueError) as e:
+        return {"ok": False, "state": "down", "why": f"arm controller does not answer: {e}"}
+
+
+def do_arms(op, cfg):
+    if op == "lower" and any(ask(s, {"op": "status"})["state"] in ("holding", "moving", "fault") for s in ("left", "right")):
+        return False, "nothing done. A hand is closed or not answering: put the table down and open the hands first"
+    path = cfg["arm_path"]
+    r = ask_arms(f"{op} {len(path)} " + " ".join(str(float(v)) for point in path for v in point))
+    return r["ok"], r["why"]
+
+
+def describe_arms(r):
+    text = {"off": "down, stock controller", "holding": "UP, HOLDING", "down": "controller not running"}.get(r["state"], r["state"])
+    line = f"ARMS   {text}"
+    if r["state"] != "down":
+        worst = max(abs(a - b) for a, b in zip(r["target"], r["q"])) if r["state"] != "off" else 0
+        line += f"  [FSM {r['fsm']}, tilt {r['tilt'][0]:+.2f} {r['tilt'][1]:+.2f}, off target {worst:.2f} rad]"
+    return line + (f"\n      ! {r['error']}" if r.get("error") else "")
+
+
 def do_grip(sides, cfg, name=None, fraction=1.0, seconds=None):
     name = name or cfg["default_pose"]
     if name not in cfg["poses"]:
@@ -95,6 +133,10 @@ def do_init(sides):
 
 
 def do_stop(sides):
+    if len(sides) == 2:
+        arms = ask_arms("quit")
+        if not arms["ok"] and arms["state"] != "down":
+            return False, arms["why"]
     up = [s for s in sides if ask(s, {"op": "status"})["state"] != "down"]
     return act(up, {"op": "stop"}, ("connected", "ready")) if up else (True, "was not running")
 
@@ -120,6 +162,19 @@ def do_start(sides, dry=False):
                 bad.append(f"{side}: {log_tail(side, 1).strip()}")
                 break
             time.sleep(0.1)
+    if len(sides) == 2 and ask_arms("status")["state"] == "down":
+        binary = os.path.join(HERE, "build", "armd")
+        if not os.path.exists(binary):
+            bad.append("arms: not built, run setup.sh")
+        else:
+            with open(os.path.join(RUN_DIR, "arms.log"), "a") as log:
+                p = subprocess.Popen([binary, RUN_DIR, "--dry" if dry else load_config()["interface"]],
+                                     stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            while ask_arms("status")["state"] == "down":
+                if p.poll() is not None or time.monotonic() > deadline:
+                    bad.append(f"arms: {log_tail('arms', 1).strip()}")
+                    break
+                time.sleep(0.1)
     return (False, "; ".join(bad)) if bad else (True, "")
 
 
@@ -152,7 +207,8 @@ def describe(r):
     return "\n".join(lines)
 
 
-KEYS = "g grip   o open (then y if holding)   ] tighter   [ looser   i home   q quit (hands stay as they are)"
+KEYS = ["hands:  g grip   o open (then y if holding)   ] tighter   [ looser   i home (then y)",
+        "arms:   u raise (then y)   d lower (then y)          q quit, everything stays as it is"]
 
 
 def console(sides, cfg):
@@ -166,7 +222,7 @@ def console(sides, cfg):
             replies = ask_all(sides, {"op": "status"})
             if confirm and time.monotonic() > confirm[1]:
                 confirm, msg = None, "cancelled"
-            lines = ["GMH15 hands", KEYS, ""]
+            lines = ["G1 + GMH15", *KEYS, ""] + describe_arms(ask_arms("status")).split("\n")
             for r in replies:
                 lines += describe(r).split("\n")
             lines += ["", f"closing {fraction:.2f}   {msg}"]
@@ -184,8 +240,11 @@ def console(sides, cfg):
                 if key != "y":
                     msg = "cancelled"
                     continue
-                ok, why = do_open(sides, cfg) if action == "open" else do_init(sides)
-                msg = why or ("open" if action == "open" else "homed")
+                if action in ("raise", "lower"):
+                    ok, why = do_arms(action, cfg)
+                else:
+                    ok, why = do_open(sides, cfg) if action == "open" else do_init(sides)
+                msg = why or {"open": "open", "init": "homed", "raise": "raising", "lower": "lowering"}[action]
                 continue
             if key == "q":
                 return
@@ -200,6 +259,9 @@ def console(sides, cfg):
                     msg = why or "open"
             elif key == "i":
                 confirm, msg = ("init", time.monotonic() + 5), "Homing moves the fingers; hands must be empty. y = start"
+            elif key in "ud":
+                confirm = ("raise" if key == "u" else "lower", time.monotonic() + 5)
+                msg = f"The arms will {confirm[0]}, keep clear. y = start"
             elif key in "[]":
                 fraction = round(min(1.3, max(0.5, fraction + (0.05 if key == "]" else -0.05))), 2)
                 msg = "used at the next g"
@@ -213,6 +275,15 @@ def console(sides, cfg):
         print("Console closed, hands unchanged.")
 
 
+def wait_arms(timeout=30.0):
+    end = time.monotonic() + timeout
+    r = ask_arms("status")
+    while time.monotonic() < end and r["state"] not in ("off", "holding", "down"):
+        time.sleep(0.1)
+        r = ask_arms("status")
+    return r
+
+
 def wait_settled(sides, timeout=25.0):
     """Wait for the motion to end, so the hand is in place when the command returns."""
     end = time.monotonic() + timeout
@@ -223,7 +294,7 @@ def wait_settled(sides, timeout=25.0):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", nargs="?", default="console",
-                    choices=["start", "status", "init", "grip", "open", "stop", "console", "log"])
+                    choices=["start", "status", "init", "grip", "open", "raise", "lower", "stop", "console", "log"])
     ap.add_argument("pose", nargs="?", help="pose name for grip")
     ap.add_argument("--side", choices=["left", "right", "both"], default="both")
     ap.add_argument("--fraction", type=float, default=1.0)
@@ -236,7 +307,7 @@ def main():
     if args.cmd == "console":
         return console(sides, cfg)
     if args.cmd == "log":
-        for s in sides:
+        for s in sides + ["arms"]:
             print(f"--- {s}\n{log_tail(s)}", end="")
         return
     ok, why = True, ""
@@ -248,12 +319,18 @@ def main():
         ok, why = do_grip(sides, cfg, args.pose, args.fraction)
     elif args.cmd == "open":
         ok, why = do_open(sides, cfg)
+    elif args.cmd in ("raise", "lower"):
+        ok, why = do_arms(args.cmd, cfg)
+        if ok:
+            r = wait_arms()
+            ok, why = (False, r["error"]) if r.get("error") else (True, "")
     elif args.cmd == "stop":
         ok, why = do_stop(sides)
     if ok and args.cmd in ("init", "grip", "open"):
         wait_settled(sides)
     replies = ask_all(sides, {"op": "status"})
-    print(json.dumps(replies, ensure_ascii=False) if args.json else "\n".join(describe(r) for r in replies))
+    arms = ask_arms("status")
+    print(json.dumps(replies + [{"side": "arms", **arms}]) if args.json else "\n".join([describe(r) for r in replies] + [describe_arms(arms)]))
     if why:
         print(("" if ok else "FAILED: ") + why)
     sys.exit(0 if ok else 1)

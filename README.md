@@ -1,6 +1,7 @@
 # G1 + GMH15 fixed hand pose
 
-Holds a fixed pose on both PaXini GMH15 hands while the G1 is driven with the gamepad. Controlled from a Mac.
+Raises the G1's arms and holds a fixed pose on both PaXini GMH15 hands while the G1 is driven with the gamepad.
+Controlled from a Mac. The G1 stays in its stock walking mode (R1+X or R1+Y), not in debug mode.
 
 | Hand | Connection to the G1 (PC2) | Port |
 |---|---|---|
@@ -8,7 +9,7 @@ Holds a fixed pose on both PaXini GMH15 hands while the G1 is driven with the ga
 | Right | USB | `/dev/ttyACM0` |
 
 - `mac/`: runs on the Mac. `hands` sends commands and has the keyboard console, `g1_git` updates the G1.
-- `g1/`: runs on the G1. One background process per hand keeps the pose; also the SDK setup and RS485 driver.
+- `g1/`: runs on the G1. Background processes keep the pose: one per hand, one for the arms (`arm_sdk`). Also the setup.
 
 ## Setup
 
@@ -40,10 +41,13 @@ On the Mac:
 
 ```bash
 mac/hands start    # connect, no motion
+mac/hands raise    # arms up, palms up; do this before init, the thumbs are next to the legs
 mac/hands init     # home both hands, fingers move; once after every hand power-up
-mac/hands          # console: g grip, o then y open, ] tighter, [ looser, q quit
-mac/hands stop     # when done, hands open
+mac/hands          # console: g grip, o then y open, u then y raise, d then y lower, q quit
+mac/hands stop     # when done: hands open, arms down
 ```
 
-The hands keep their pose when the console is closed or the Mac disconnects.
-The pose and the current limit (grip force) are in `g1/config.json`; restart with `stop` and `start` after changing the limit.
+Arms and hands keep their pose when the console is closed or the Mac disconnects. L2+B on the gamepad (damping) also
+releases the arms.
+Hand pose, current limit (grip force) and arm path are in `g1/config.json`; restart with `stop` and `start` after changing
+the limit.

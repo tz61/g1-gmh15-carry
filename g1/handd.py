@@ -4,9 +4,12 @@
 One process per hand. Commands arrive on a unix socket (run/<side>.sock), one JSON line each way.
 This process keeps the pose, whoever sends commands: the hand holds when the Mac or ssh goes away.
 
+The hand has 7 motors for its 11 joints (one per finger, three for the thumb), so poses are motor positions.
+
 States:
     connected  connected, motors off, not homed (run init after every hand power-up)
     ready      homed, motors on, hand open
+    relaxed    homed, motors off: the fingers can be shaped by hand and saved as the grasp
     moving     on the way to a pose
     holding    keeping a pose
     fault      commands keep failing (loose cable). Motors stay on; reconnects every 2 s. If the
@@ -36,7 +39,10 @@ FINGERS = ("index", "middle", "ring", "pinky", "thumb")
 JOINTS = ("index_1", "index_2", "middle_1", "middle_2", "ring_1", "ring_2", "pinky_1", "pinky_2", "thumb_swing", "thumb_1", "thumb_2")
 TAXELS = (50, 50, 50, 50, 127)      # sensing points per finger, in the order the SDK returns them
 FAIL_LIMIT = 15        # consecutive failures (about 0.5 s) before "fault"
-CLOSED_EPS = 50.0      # any joint command above this means the hand may be holding something
+M = 7                  # motors: index, middle, ring, pinky, thumb swing, thumb, thumb tip
+MOTOR_MAX = (6500, 6500, 6500, 6500, 9600, 8700, 12000)     # about full travel, measured by moving the fingers
+OPEN_MOTORS = [0.0, 0.0, 0.0, 0.0, 4800.0, 0.0, 0.0]        # open hand; init replaces it with the measured one
+CLOSED_EPS = 330.0     # a finger or thumb motor this far from open: the hand may be holding something (5 % of the travel)
 
 
 def load_config():
@@ -51,6 +57,12 @@ def clip(values):
     if not all(math.isfinite(v) for v in out):
         raise ValueError("pose contains an invalid number")
     return [min(max(v, lo), hi) for v, lo, hi in zip(out, LO, HI)]
+
+
+def clip_motors(values):
+    if len(values) != M or not all(math.isfinite(float(v)) for v in values):
+        raise ValueError(f"a pose needs {M} motor positions")
+    return [min(max(float(v), 0.0), float(top)) for v, top in zip(values, MOTOR_MAX)]
 
 
 def ramp(a, b, seconds):
@@ -79,8 +91,8 @@ def find_port(want):
 
 class RealHand:
     def __init__(self, side, port):
-        from pxdex.dh15 import ControlMode, Dex15MotorCurrent, Dex15MotorSpeed, DexH15Control
-        self.ControlMode, self.Cur, self.Spd = ControlMode, Dex15MotorCurrent, Dex15MotorSpeed
+        from pxdex.dh15 import ControlMode, Dex15MotorCurrent, Dex15MotorPosition, Dex15MotorSpeed, DexH15Control
+        self.ControlMode, self.Cur, self.Spd, self.Pos = ControlMode, Dex15MotorCurrent, Dex15MotorSpeed, Dex15MotorPosition
         self.port, self.h = port, DexH15Control()
         self.usb = os.path.basename(os.path.realpath(port)).startswith("ttyACM")
         self.link = "USB" if self.usb else "RS485"
@@ -154,8 +166,23 @@ class RealHand:
                h.setMotorMaxCurrent(a, self._make(self.Cur, "current", old["current"])):
                 os.remove(self.limits_file)
 
-    def command(self, values):
-        return self.h.setJointPositionsAngle(self.addr, list(values)) == 1
+    def command(self, motors):
+        return self.h.setMotorTargetPosition(self.addr, self._make(self.Pos, "pos", [round(v) for v in motors])) == 1
+
+    def motors(self):
+        return [float(v) for v in self._limits(self.h.getMotorPosition(self.addr), "pos")]
+
+    def go_open(self):
+        """After homing: to the open pose, which is given in joint angles. Returns its motor positions."""
+        for v in ramp(clip(self.joints() or OPEN), OPEN, 1.0) + [OPEN] * 60:
+            if self.h.setJointPositionsAngle(self.addr, v) != 1:
+                raise RuntimeError("could not open the hand after homing")
+            time.sleep(1 / HZ)
+            now = self.motors()
+            if v is OPEN and max(abs(a - b) for a, b in zip(now, last)) < 3:
+                break
+            last = now
+        return clip_motors(now)
 
     def joints(self):
         ok, v = self.h.getJointPositionsAngle(self.addr)
@@ -181,22 +208,23 @@ class RealHand:
 
 
 class DryHand:
-    """Stand-in without hardware. Files in run/ simulate faults: <side>.break, <side>.nojoints."""
+    """Stand-in without hardware. Files in run/ simulate faults: <side>.break, <side>.nodata; and fingers shaped by
+    hand while the motors are off: <side>.shape with 7 motor positions."""
     port, link, serial = "dry", "DRY", "DRY"
 
     def __init__(self, side, port=None):
-        self.q, self.file = list(OPEN), os.path.join(RUN_DIR, f"{side}.dry.json")
+        self.m, self.file = [0.0] * M, os.path.join(RUN_DIR, f"{side}.dry.json")
         self.break_file = os.path.join(RUN_DIR, f"{side}.break")
         if os.path.exists(self.break_file):
             raise RuntimeError("(dry run) no connection")
         self.on = False
         if os.path.exists(self.file):   # the hand keeps its state when the process restarts
             with open(self.file) as f:
-                self.q, self.on = json.load(f)
+                self.m, self.on = json.load(f)
 
     def _save(self):
         with open(self.file, "w") as f:
-            json.dump([self.q, self.on], f)
+            json.dump([self.m, self.on], f)
 
     def enabled(self):
         return self.on
@@ -206,7 +234,7 @@ class DryHand:
 
     def home(self):
         time.sleep(0.3)
-        self.q, self.on = list(OPEN), False
+        self.m, self.on = [0.0] * M, False
         self._save()
 
     def enable(self, speed, current):
@@ -217,18 +245,32 @@ class DryHand:
         self.on = False
         self._save()
 
-    def command(self, values):
+    def go_open(self):
+        self.m = list(OPEN_MOTORS)
+        self._save()
+        return list(self.m)
+
+    def motors(self):
+        if os.path.exists(self.break_file.replace(".break", ".nodata")):
+            raise RuntimeError("(dry run) no data")
+        shape = self.break_file.replace(".break", ".shape")
+        if not self.on and os.path.exists(shape):
+            with open(shape) as f:
+                self.m = json.load(f)
+        return list(self.m)
+
+    def command(self, motors):
         if os.path.exists(self.break_file):
             return False
-        self.q = list(values)
+        self.m = list(motors)
         self._save()
         return True
 
     def joints(self):
-        return None if os.path.exists(self.break_file.replace(".break", ".nojoints")) else list(self.q)
+        return [v for k in range(4) for v in (self.m[k] / 6.5, 0.0)] + [self.m[4] / 9.6 - 500, self.m[5] / 8.7, self.m[6] / 12]
 
     def sample(self, joints):
-        return list(self.q), [0] * 21 + [25.0] * 5, [0] * 15, [0] * 3 * sum(TAXELS)
+        return self.joints(), [round(v) for v in self.m] + [0] * 14 + [25.0] * 5, [0] * 15, [0] * 3 * sum(TAXELS)
 
     def sensors(self):
         return {"motor_current": [0] * 7, "temperature": [25.0] * 5, "force_z": [0] * 5}
@@ -244,17 +286,18 @@ class Controller:
         self.plan, self.fails, self.error = [], 0, None
         self.pose, self.fraction = None, 0.0
         self.running, self.measured = True, {}
-        self.on = hand.enabled()
-        self.cmd = list(OPEN)
+        self.on = self.homed = hand.enabled()
+        self.cmd, self.open = list(OPEN_MOTORS), list(OPEN_MOTORS)
         if self.on:
             # The previous process died with the motors on: keep sending its last command. Not the measured
-            # angles: they are smaller while holding something, so sending them would release the grip force.
-            self.cmd, self.pose, self.fraction = self.load_last()
+            # positions: they are smaller while holding something, so sending them would release the grip force.
+            self.cmd, self.open, self.pose, self.fraction = self.load_last()
             print("motors already on, taking over", self.pose, [round(v) for v in self.cmd], flush=True)
         else:
             self.forget_last()
         self.t_hold = self.t_monitor = self.t_reconnect = 0.0
         self.record, self.rows, self.missed, self.t_flush = None, 0, 0, 0.0
+        self.captured = None
 
     # ---- last command that worked, kept in a file for a restart after a crash
     def last_file(self):
@@ -263,7 +306,7 @@ class Controller:
     def save_last(self):
         tmp = self.last_file() + ".tmp"
         with open(tmp, "w") as f:
-            json.dump([self.cmd, self.pose, self.fraction], f)
+            json.dump([self.cmd, self.open, self.pose, self.fraction], f)
         os.replace(tmp, self.last_file())
 
     def forget_last(self):
@@ -273,25 +316,23 @@ class Controller:
     def load_last(self):
         try:
             with open(self.last_file()) as f:
-                cmd, pose, fraction = json.load(f)
-            return clip(cmd), pose, fraction
+                cmd, opened, pose, fraction = json.load(f)
+            return clip_motors(cmd), clip_motors(opened), pose, fraction
         except (OSError, ValueError, TypeError):
             pass
-        for _ in range(20):      # enabled by another program: only the measured angles are known
-            joints = self.hand.joints()
-            if joints:
-                return clip(joints), "takeover", 0.0
-            time.sleep(0.05)
-        raise RuntimeError("motors are on, but neither the last command nor the joint angles are known; not taking over")
+        try:                     # enabled by another program: only the measured positions are known
+            return clip_motors(self.hand.motors()), list(OPEN_MOTORS), "takeover", 0.0
+        except Exception:
+            raise RuntimeError("motors are on, but neither the last command nor their position is known; not taking over")
 
     def closed(self):
         """Whether the hand is commanded closed (thumb swing ignored)."""
         end = self.plan[-1] if self.plan else self.cmd
-        return self.on and any(v > CLOSED_EPS for pose in (self.cmd, end) for i, v in enumerate(pose) if i != 8)
+        return self.on and any(v - o > CLOSED_EPS for pose in (self.cmd, end) for i, (v, o) in enumerate(zip(pose, self.open)) if i != 4)
 
     def state(self):
         if not self.on:
-            return "connected"
+            return "relaxed" if self.homed else "connected"
         if self.fails >= FAIL_LIMIT:
             return "fault"
         if self.plan:
@@ -305,17 +346,54 @@ class Controller:
     def do_init(self, _):
         if self.closed():
             raise RuntimeError("hand is closed, homing would let go. Run open first")
-        self.plan, self.on = [], False
+        self.plan, self.on, self.homed = [], False, False
         self.forget_last()
         self.hand.home()
         self.hand.enable(self.cfg["speed"], self.cfg["current"])
-        self.cmd = clip(self.hand.joints() or OPEN)
-        self.on, self.fails, self.error = True, 0, None
+        self.open = self.hand.go_open()
+        self.cmd = list(self.open)
+        self.on, self.homed, self.fails, self.error = True, True, 0, None
         self.pose, self.fraction = None, 0.0
-        self.plan = ramp(self.cmd, OPEN, 1.0)
+        self.save_last()
+
+    def engage(self):
+        """Motors on again after relax, at the present position: no motion."""
+        self.cmd = clip_motors(self.hand.motors())
+        self.hand.enable(self.cfg["speed"], self.cfg["current"])
+        self.on, self.fails, self.error = True, 0, None
+        self.save_last()
+
+    def do_relax(self, _):
+        """Motors off, so that the fingers can be shaped by hand. The position is still tracked."""
+        if not self.homed:
+            raise RuntimeError("not homed, run init first")
+        if self.closed():
+            raise RuntimeError("hand is closed, relaxing would let go. Run open first")
+        if self.on:
+            self.hand.disable()
+            self.on = False
+            self.forget_last()
+        self.pose, self.fraction = None, 0.0
+
+    def do_capture(self, _):
+        """Read the pose shaped by hand, then hold it. Refused while the fingers still move."""
+        if not self.homed:
+            raise RuntimeError("not homed, run init first")
+        if self.plan or self.fails >= FAIL_LIMIT:
+            raise RuntimeError("the hand is moving or not answering, try again")
+        seen = []
+        for _ in range(6):
+            seen.append(self.hand.motors())
+            time.sleep(0.05)
+        if max(max(v) - min(v) for v in zip(*seen)) > 60:
+            raise RuntimeError("the fingers still move, keep them still and save again")
+        self.captured = {"motors": [round(v) for v in clip_motors(seen[-1])], "joints": [round(v) for v in self.hand.joints() or []]}
+        if not self.on:
+            self.engage()
+        self.pose, self.fraction = "grasp", 1.0
 
     def do_goto(self, req):
-        if not self.on:
+        if not self.homed:
             raise RuntimeError("not homed, run init first")
         if self.state() == "fault":
             raise RuntimeError(f"no communication, still retrying: {self.error}")
@@ -323,7 +401,10 @@ class Controller:
         seconds = float(req["seconds"])
         if not 0.0 <= fraction <= 1.3 or not 0.5 <= seconds <= 20.0:
             raise ValueError("fraction must be 0 to 1.3, seconds 0.5 to 20")
-        target = clip([v * fraction for v in clip(req["values"])])
+        grasp = clip_motors(req["motors"]) if fraction > 0 else self.open
+        target = clip_motors([o + (g - o) * fraction for o, g in zip(self.open, grasp)])      # fraction 0 is open, 1 the pose
+        if not self.on:
+            self.engage()
         self.plan = ramp(self.cmd, target, seconds)
         self.pose, self.fraction = req.get("name", "custom"), fraction
 
@@ -334,8 +415,8 @@ class Controller:
         _, _, total, points = self.hand.sample(False)
         if len(total) != 15 or len(points) != 3 * sum(TAXELS):
             raise RuntimeError(f"unexpected tactile data: {len(total)} and {len(points)} values")
-        head = ["time", "mono", "read_ms", "state", "pose", "fraction", "hand_status"] + [f"cmd_{j}" for j in JOINTS] + [f"q_{j}" for j in JOINTS]
-        head += [f"motor{i}_{k}" for k in ("pos", "current", "velocity") for i in range(1, 8)] + [f"temp_{f}" for f in FINGERS]
+        head = ["time", "mono", "read_ms", "state", "pose", "fraction", "hand_status"] + [f"q_{j}" for j in JOINTS]
+        head += [f"motor{i}_{k}" for k in ("cmd", "pos", "current", "velocity") for i in range(1, 8)] + [f"temp_{f}" for f in FINGERS]
         head += [f"force_{f}_{c}" for f in FINGERS for c in "xyz"]
         head += [f"tac_{f}_{i:03d}_{c}" for f, n in zip(FINGERS, TAXELS) for i in range(n) for c in "xyz"]
         self.record = open(req["file"], "x")
@@ -350,13 +431,13 @@ class Controller:
     def write_row(self, now):
         t = time.perf_counter()
         try:
-            q, motors, total, points = self.hand.sample(self.on)
+            q, motors, total, points = self.hand.sample(self.homed)
         except Exception:
             self.missed += 1
             return
         ms = (time.perf_counter() - t) * 1000
         row = [f"{time.time():.6f}", f"{now:.6f}", f"{ms:.1f}", self.state(), self.pose or "", self.fraction, self.measured.get("hand_status", "")]
-        row += [round(v, 1) for v in self.cmd] + ["" if v is None else round(v, 1) for v in q] + motors + total + points
+        row += ["" if v is None else round(v, 1) for v in q] + [round(v) if self.on else "" for v in self.cmd] + motors + total + points
         try:
             self.record.write(",".join(map(str, row)) + "\n")
             self.rows += 1
@@ -372,7 +453,7 @@ class Controller:
             raise RuntimeError("hand is closed, stopping would let go. Run open first")
         if self.on:
             self.hand.disable()
-            self.on = False
+            self.on = self.homed = False
             self.forget_last()
         self.do_record_stop(None)
         self.running = False
@@ -390,7 +471,7 @@ class Controller:
                 self.fails, self.error = 0, None
                 print("reconnected, motors still on, keep holding", flush=True)
             else:
-                self.on, self.fails = False, 0
+                self.on, self.homed, self.fails = False, False, 0
                 self.forget_last()
                 self.error = "reconnected, but the motors are off (power lost?): run init again"
                 print(self.error, flush=True)
@@ -398,7 +479,7 @@ class Controller:
             self.error = f"reconnect failed: {e}"
 
     def tick(self, now):
-        if self.on and self.fails >= FAIL_LIMIT:
+        if self.fails >= FAIL_LIMIT:
             if now - self.t_reconnect >= 2.0:
                 self.reconnect()
                 self.t_reconnect = time.monotonic()
@@ -406,7 +487,7 @@ class Controller:
             self.t_hold = now
             want = self.plan[0] if self.plan else self.cmd
             try:
-                ok, why = self.hand.command(want), "joint command failed"
+                ok, why = self.hand.command(want), "motor command failed"
             except Exception as e:
                 ok, why = False, f"{type(e).__name__}: {e}"
             if ok:
@@ -425,16 +506,20 @@ class Controller:
         if self.fails < FAIL_LIMIT and now - self.t_monitor >= 0.5:
             self.t_monitor = now
             try:
-                joints = self.hand.joints() if self.on else None   # meaningless before homing, and may fail
+                joints = self.hand.joints() if self.homed else None   # meaningless before homing, and may fail
                 status, faults = self.hand.health()
                 self.measured = {"joints": joints and [round(v) for v in joints], "hand_status": status,
-                                 "faults": faults, **self.hand.sensors()}
+                                 "faults": faults, "motors": [round(v) for v in self.hand.motors()], **self.hand.sensors()}
+                if not self.on:
+                    self.fails, self.error = 0, None if self.homed else self.error
             except Exception as e:
                 self.measured["read_error"] = f"{type(e).__name__}: {e}"
+                if not self.on:            # nothing is commanded, so a lost connection shows only here
+                    self.fails += FAIL_LIMIT // 3
 
     def snapshot(self):
         return {"side": self.side, "state": self.state(), "pose": self.pose, "fraction": self.fraction,
-                "command": [round(v) for v in self.cmd], "error": self.error, "port": self.hand.port,
+                "command": [round(v) for v in self.cmd], "open": [round(v) for v in self.open], "captured": self.captured, "error": self.error, "port": self.hand.port,
                 "link": self.hand.link, "serial": self.hand.serial, "pid": os.getpid(),
                 "recording": bool(self.record), "rows": self.rows, "missed": self.missed, **self.measured}
 

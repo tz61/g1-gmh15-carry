@@ -4,8 +4,10 @@
     hands.py start [--dry]     start the hand and arm controllers (connect only, no motion)
     hands.py status            show the state, no motion
     hands.py init              home and enable, fingers move; once after every hand power-up
-    hands.py grip [pose]       close and keep holding; default pose is in config.json
+    hands.py grip              close to the saved grasp and keep holding (grasp is the same command)
     hands.py open              let go
+    hands.py relax             motors off, hands open: shape the fingers by hand into the grasp you want
+    hands.py save              store that shape as the grasp and hold it; each hand has its own (grasp.json)
     hands.py raise             both arms to the low point, palms up under the table; from lift: back down to it
     hands.py lift              from there 13 cm straight up; both hold until the next command, in R1+X or R1+Y mode
     hands.py lower             arms down to the sides, the stock controller has them again; hands must be open
@@ -16,7 +18,7 @@
     hands.py log               controller logs
 
     --side left|right          one hand only (default both: if one is not ready, neither moves)
-    --fraction 0.9             how far grip closes: 1 is the pose itself, max 1.3
+    --fraction 0.9             how far grip closes: 1 is the saved grasp, above 1 squeezes harder, max 1.3
 """
 import argparse
 import json
@@ -34,10 +36,11 @@ from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 RUN_DIR = os.environ.get("HANDS_RUN_DIR", os.path.join(HERE, "run"))
+GRASP_FILE = os.environ.get("HANDS_GRASP_FILE", os.path.join(HERE, "grasp.json"))
 REC_DIR = os.environ.get("HANDS_RECORD_DIR", os.path.join(HERE, "records"))
 SDK_HOME = os.environ.get("GMH15_HOME", os.path.expanduser("~/gmh15"))
 NAME = {"left": "LEFT ", "right": "RIGHT"}
-STATE = {"connected": "connected, not homed", "ready": "open, ready", "moving": "moving", "holding": "HOLDING",
+STATE = {"connected": "connected, not homed", "ready": "open, ready", "relaxed": "RELAXED, shape the fingers", "moving": "moving", "holding": "HOLDING",
          "fault": "NO COMMUNICATION", "down": "controller not running"}
 
 
@@ -66,8 +69,9 @@ def ask(side, req, timeout=15.0):
 
 
 def ask_all(sides, req):
+    """req is one request for all, or a dict with one per side."""
     with ThreadPoolExecutor(len(sides)) as ex:
-        return list(ex.map(lambda s: ask(s, req), sides))
+        return list(ex.map(lambda s: ask(s, req if "op" in req else req[s]), sides))
 
 
 def act(sides, req, allowed):
@@ -82,7 +86,32 @@ def act(sides, req, allowed):
     return (False, "; ".join(bad)) if bad else (True, "")
 
 
-MOVABLE = ("ready", "holding", "moving")
+MOVABLE = ("ready", "holding", "moving", "relaxed")
+
+
+def load_grasp():
+    try:
+        with open(GRASP_FILE) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+
+def do_relax(sides):
+    return act(sides, {"op": "relax"}, ("ready", "relaxed"))
+
+
+def do_save(sides):
+    ok, why = act(sides, {"op": "capture"}, ("relaxed", "ready", "holding"))
+    if not ok:
+        return ok, why
+    grasp = load_grasp()
+    for r in ask_all(sides, {"op": "status"}):
+        grasp[r["side"]] = {**r["captured"], "saved": time.strftime("%F %T")}
+    with open(GRASP_FILE + ".tmp", "w") as f:
+        f.write("{\n" + ",\n".join(f'  "{s}": {json.dumps(g)}' for s, g in sorted(grasp.items())) + "\n}\n")
+    os.replace(GRASP_FILE + ".tmp", GRASP_FILE)
+    return True, ""
 
 
 def ask_arms(line, timeout=5.0):
@@ -228,21 +257,21 @@ def describe_record():
     return [f"REC    {time.time() - r['start']:.0f} s  {os.path.basename(r['dir'])}  (robot{''.join(f', {s} hand' for s in r['sides'])})"] if r else []
 
 
-def do_grip(sides, cfg, name=None, fraction=1.0, seconds=None):
-    name = name or cfg["default_pose"]
-    if name not in cfg["poses"]:
-        return False, f"no pose {name}, available: {', '.join(cfg['poses'])}"
-    return act(sides, {"op": "goto", "name": name, "values": cfg["poses"][name], "fraction": fraction,
-                       "seconds": seconds or cfg["close_seconds"]}, MOVABLE)
+def do_grip(sides, cfg, fraction=1.0, seconds=None):
+    grasp = load_grasp()
+    missing = [s for s in sides if s not in grasp]
+    if missing:
+        return False, f"nothing done. No grasp saved for: {', '.join(missing)}. Run relax, shape the fingers by hand, then save"
+    return act(sides, {s: {"op": "goto", "name": "grasp", "motors": grasp[s]["motors"], "fraction": fraction,
+                           "seconds": seconds or cfg["close_seconds"]} for s in sides}, MOVABLE)
 
 
 def do_open(sides, cfg):
-    return act(sides, {"op": "goto", "name": "open", "values": [0] * 11, "fraction": 0.0,
-                       "seconds": cfg["open_seconds"]}, MOVABLE)
+    return act(sides, {"op": "goto", "name": "open", "fraction": 0.0, "seconds": cfg["open_seconds"]}, MOVABLE)
 
 
 def do_init(sides):
-    return act(sides, {"op": "init"}, ("connected", "ready"))
+    return act(sides, {"op": "init"}, ("connected", "ready", "relaxed"))
 
 
 def do_stop(sides):
@@ -250,14 +279,14 @@ def do_stop(sides):
         return False, "a record is running, end it first: record stop"
     up = [s for s in sides if ask(s, {"op": "status"})["state"] != "down"]
     if up:                                     # check the hands before stopping anything
-        ok, why = act(up, {"op": "status"}, ("connected", "ready"))
+        ok, why = act(up, {"op": "status"}, ("connected", "ready", "relaxed"))
         if not ok:
             return ok, why
     if len(sides) == 2:
         arms = ask_arms("quit")
         if not arms["ok"] and arms["state"] != "down":
             return False, arms["why"]
-    return act(up, {"op": "stop"}, ("connected", "ready")) if up else (True, "")
+    return act(up, {"op": "stop"}, ("connected", "ready", "relaxed")) if up else (True, "")
 
 
 def do_start(sides, dry=False):
@@ -314,8 +343,10 @@ def describe(r):
         head += f"  {r['pose']} x {r['fraction']:.2f}"
     lines = [f"{head}  [{r['link']} {r['port']} {r['serial']}]"]
     if r.get("joints"):
-        lines.append("      command  " + " ".join(f"{v:5d}" for v in r["command"]))
-        lines.append("      measured " + " ".join(f"{v:5d}" for v in r["joints"]))
+        if r["state"] != "relaxed":
+            lines.append("      motor command  " + " ".join(f"{v:5d}" for v in r["command"]))
+        lines.append("      motor position " + " ".join(f"{v:5d}" for v in r["motors"]))
+        lines.append("      joints         " + " ".join(f"{v:5d}" for v in r["joints"]))
     if r.get("temperature"):
         lines.append(f"      force(0.1N) {r['force_z']}  max {max(r['temperature']):.0f}C  motor current {r['motor_current']}")
     if r.get("hand_status") not in (None, 1) or r.get("faults"):
@@ -327,6 +358,7 @@ def describe(r):
 
 
 KEYS = ["hands:  g grip   o open (then y if holding)   ] tighter   [ looser   i home (then y)",
+        "grasp:  x relax (then y), shape the fingers by hand, s save",
         "arms:   u low point   l lift 13 cm   d down to the sides (then y each)   r record start/stop   q quit"]
 
 
@@ -361,14 +393,16 @@ def console(sides, cfg):
                     continue
                 if action in ("raise", "lift", "lower"):
                     ok, why = do_arms(action, cfg)
+                elif action == "relax":
+                    ok, why = do_relax(sides)
                 else:
                     ok, why = do_open(sides, cfg) if action == "open" else do_init(sides)
-                msg = why or {"open": "open", "init": "homed", "raise": "to the low point", "lift": "lifting", "lower": "down to the sides"}[action]
+                msg = why or {"relax": "shape the fingers, then s", "open": "open", "init": "homed", "raise": "to the low point", "lift": "lifting", "lower": "down to the sides"}[action]
                 continue
             if key == "q":
                 return
             if key == "g":
-                ok, why = do_grip(sides, cfg, None, fraction)
+                ok, why = do_grip(sides, cfg, fraction)
                 msg = why or "grip"
             elif key == "o":
                 if any(r["state"] in ("holding", "moving", "fault") for r in replies):
@@ -378,6 +412,11 @@ def console(sides, cfg):
                     msg = why or "open"
             elif key == "i":
                 confirm, msg = ("init", time.monotonic() + 5), "Homing moves the fingers; hands must be empty. y = start"
+            elif key == "x":
+                confirm, msg = ("relax", time.monotonic() + 5), "Motors off, the fingers go loose. y = relax"
+            elif key == "s":
+                ok, why = do_save(sides)
+                msg = why or "grasp saved, holding it"
             elif key == "r":
                 if recording():
                     termios.tcsetattr(fd, termios.TCSADRAIN, old)
@@ -394,7 +433,7 @@ def console(sides, cfg):
                 fraction = round(min(1.3, max(0.5, fraction + (0.05 if key == "]" else -0.05))), 2)
                 msg = "used at the next g"
                 if replies and all(r["state"] == "holding" for r in replies):
-                    ok, why = do_grip(sides, cfg, None, fraction, 0.5)
+                    ok, why = do_grip(sides, cfg, fraction, 0.5)
                     msg = why or "adjusted"
     except KeyboardInterrupt:
         pass
@@ -422,8 +461,8 @@ def wait_settled(sides, timeout=25.0):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", nargs="?", default="console",
-                    choices=["start", "status", "init", "grip", "open", "raise", "lift", "lower", "stop", "record", "console", "log"])
-    ap.add_argument("pose", nargs="?", help="pose name for grip; start or stop for record")
+                    choices=["start", "status", "init", "grip", "grasp", "open", "relax", "save", "raise", "lift", "lower", "stop", "record", "console", "log"])
+    ap.add_argument("pose", nargs="?", help="start or stop, for record")
     ap.add_argument("name", nargs="?", default="", help="name for record start")
     ap.add_argument("--side", choices=["left", "right", "both"], default="both")
     ap.add_argument("--fraction", type=float, default=1.0)
@@ -457,8 +496,12 @@ def main():
         ok, why = do_start(sides, args.dry)
     elif args.cmd == "init":
         ok, why = do_init(sides)
-    elif args.cmd == "grip":
-        ok, why = do_grip(sides, cfg, args.pose, args.fraction)
+    elif args.cmd in ("grip", "grasp"):
+        ok, why = do_grip(sides, cfg, args.fraction)
+    elif args.cmd == "relax":
+        ok, why = do_relax(sides)
+    elif args.cmd == "save":
+        ok, why = do_save(sides)
     elif args.cmd == "open":
         ok, why = do_open(sides, cfg)
     elif args.cmd in ("raise", "lift", "lower"):
@@ -472,7 +515,7 @@ def main():
             for name, state in before.items():
                 print(f"{NAME.get(name, 'ARMS '):5s}  {'was not running' if state == 'down' else 'stopped'}")
             return
-    if ok and args.cmd in ("init", "grip", "open"):
+    if ok and args.cmd in ("init", "grip", "grasp", "open"):
         wait_settled(sides)
     replies = ask_all(sides, {"op": "status"})
     arms = ask_arms("status")

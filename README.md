@@ -43,10 +43,18 @@ On the Mac:
 mac/hands start    # connect, no motion
 mac/hands raise    # arms to the low point, palms up under the table; before init, the thumbs are next to the legs
 mac/hands init     # home both hands, fingers move; once after every hand power-up
+mac/hands grip     # hands close to the saved grasp and hold; open lets go
 mac/hands lift     # 13 cm up from the low point; raise goes back down to it
 mac/hands lower    # arms down to the sides; hands must be open
 mac/hands          # console: g grip, o open, u low point, l lift, d down to the sides, q quit
 mac/hands stop     # when done: hands open, arms down
+```
+
+Teach the grasp, after `init` and with the arms up. Each hand has its own, stored in `g1/grasp.json`:
+
+```bash
+mac/hands relax    # motors off, now shape the fingers by hand
+mac/hands save     # stores the shape and holds it; then try open and grip
 ```
 
 Record (any time after `start`; the robot keeps recording when the Mac disconnects):
@@ -62,5 +70,5 @@ per finger, joints, motors), `meta.json` (units, rows). The column `time` is the
 
 Arms and hands keep their pose when the console is closed or the Mac disconnects. L2+B on the gamepad (damping) also
 releases the arms.
-Hand pose, current limit (grip force), arm path and lift point are in `g1/config.json`; restart with `stop` and `start` after changing
+Current limit (grip force), arm path and lift point are in `g1/config.json`; restart with `stop` and `start` after changing
 the limit.

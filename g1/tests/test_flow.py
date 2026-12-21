@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Full flow in dry-run mode: no hands, no robot, no serial ports. About 60 s."""
+"""Full flow in dry-run mode: no hands, no robot, no serial ports. About 70 s."""
 import json
 import os
 import pty
@@ -11,14 +11,17 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 RUN = tempfile.mkdtemp(prefix="hands_test_")
-ENV = {**os.environ, "HANDS_RUN_DIR": RUN, "HANDS_RECORD_DIR": RUN + "/records"}
+EXTRA = {"HANDS_RUN_DIR": RUN, "HANDS_RECORD_DIR": RUN + "/records", "HANDS_GRASP_FILE": RUN + "/grasp.json"}
+ENV = {**os.environ, **EXTRA}
 sys.path.insert(0, ROOT)
-os.environ.update(HANDS_RUN_DIR=RUN, HANDS_RECORD_DIR=RUN + "/records")
+os.environ.update(EXTRA)
 import hands  # noqa: E402
 import handd  # noqa: E402
 
 CFG = hands.load_config()
-TABLE = [round(v) for v in handd.clip(CFG["poses"]["table"])]
+OPEN = [round(v) for v in handd.OPEN_MOTORS]
+GRASP = {"left": [4000, 4100, 4200, 4300, 6000, 2000, 900], "right": [3900, 4000, 4100, 4200, 6100, 2100, 800]}
+TABLE = GRASP["left"]
 BOTH = ["left", "right"]
 failed = 0
 
@@ -60,25 +63,40 @@ try:
     check("grip refused before homing", code == 1 and "not homed" in out and st()["state"] == "connected", out)
 
     check("home the left hand only", run("init", "--side", "left")[0] == 0 and st()["state"] == "ready")
-    code, out = run("grip")
-    check("one hand not ready: neither moves", code == 1 and st()["state"] == "ready" and max(st()["command"]) == 0, out)
-    check("home the right hand", run("init", "--side", "right")[0] == 0)
+    check("grip refused without a saved grasp", "No grasp saved" in run("grip")[1])
+    code, out = run("relax")
+    check("one hand not ready: neither relaxes", code == 1 and st()["state"] == "ready", out)
+    check("home the right hand", run("init", "--side", "right")[0] == 0 and st("right")["command"] == OPEN)
+
+    code, out = run("relax")
+    check("relax: motors off, still homed", code == 0 and all(st(s)["state"] == "relaxed" for s in BOTH) and not json.load(open(f"{RUN}/left.dry.json"))[1], out)
+    for s in BOTH:
+        json.dump(GRASP[s], open(f"{RUN}/{s}.shape", "w"))
+    code, out = run("save")
+    saved = json.load(open(RUN + "/grasp.json"))
+    check("save: each hand its own grasp, held without moving", code == 0 and all(saved[s]["motors"] == GRASP[s] == st(s)["command"]
+          and st(s)["state"] == "holding" for s in BOTH), out)
+    for s in BOTH:
+        os.remove(f"{RUN}/{s}.shape")
+    check("relax refused while closed", run("relax")[0] == 1 and st()["state"] == "holding")
+    check("open again", run("open")[0] == 0 and all(st(s)["command"] == OPEN and st(s)["state"] == "ready" for s in BOTH))
+    check("relax, then open without saving", run("relax")[0] == 0 and run("open")[0] == 0 and st()["state"] == "ready")
 
     code, out = run("grip")
-    check("both hands reach the table pose", code == 0 and all(st(s)["command"] == TABLE and st(s)["state"] == "holding" for s in BOTH), out)
+    check("both hands reach their grasp", code == 0 and all(st(s)["command"] == GRASP[s] and st(s)["state"] == "holding" for s in BOTH), out)
     code, out = run("init")
     check("homing refused while closed", code == 1 and st()["command"] == TABLE, out)
     check("stop refused while closed, arm controller included", run("stop")[0] == 1 and st()["state"] == "holding"
           and hands.ask_arms("status")["state"] == "off")
     check("also refused when sent straight to the controller", not hands.ask("left", {"op": "init"})["ok"] and not hands.ask("left", {"op": "stop"})["ok"])
-    bad = [{"op": "goto", "values": [1] * 3, "seconds": 1}, {"op": "goto", "values": [float("nan")] * 11, "seconds": 1},
-           {"op": "goto", "values": [0] * 11, "seconds": 0}, {"op": "goto", "values": TABLE, "fraction": 9, "seconds": 1}, {"op": "x"}]
+    bad = [{"op": "goto", "motors": [1] * 3, "seconds": 1}, {"op": "goto", "motors": [float("nan")] * 7, "seconds": 1},
+           {"op": "goto", "motors": TABLE, "seconds": 0}, {"op": "goto", "motors": TABLE, "fraction": 9, "seconds": 1}, {"op": "x"}]
     check("invalid commands refused, no motion", not any(hands.ask("left", b)["ok"] for b in bad) and st()["command"] == TABLE)
 
     touch("left.break")
     check("loose cable: left hand reports a fault", wait(lambda: st()["state"] == "fault"), st())
-    check("right hand not affected", st("right")["state"] == "holding" and st("right")["command"] == TABLE)
-    check("open with one faulty hand: neither moves", run("open")[0] == 1 and st("right")["command"] == TABLE)
+    check("right hand not affected", st("right")["state"] == "holding" and st("right")["command"] == GRASP["right"])
+    check("open with one faulty hand: neither moves", run("open")[0] == 1 and st("right")["command"] == GRASP["right"])
     os.remove(f"{RUN}/left.break")
     check("cable back: recovers by itself, same pose", wait(lambda: st()["state"] == "holding") and st()["command"] == TABLE, st())
 
@@ -90,10 +108,10 @@ try:
     old = st()["pid"]
     crash()
     check("controller killed and restarted: same command, same grip", run("start", "--dry")[0] == 0 and st()["state"] == "holding"
-          and st()["command"] == TABLE and st()["pose"] == "table" and st()["pid"] != old, st())
+          and st()["command"] == TABLE and st()["pose"] == "grasp" and st()["pid"] != old, st())
     crash()
-    touch("left.nojoints")
-    check("restart without joint readings does not let go", run("start", "--dry")[0] == 0 and st()["command"] == TABLE, st())
+    touch("left.nodata")
+    check("restart without position readings does not let go", run("start", "--dry")[0] == 0 and st()["command"] == TABLE, st())
     crash()
     last = open(f"{RUN}/left.last.json").read()
     os.remove(f"{RUN}/left.last.json")
@@ -101,16 +119,20 @@ try:
     check("nothing known about the pose: refuses to take over", code == 1 and "not taking over" in out
           and json.load(open(f"{RUN}/left.dry.json"))[0][0] == TABLE[0] * 0.7, out)
     open(f"{RUN}/left.last.json", "w").write(last)
-    os.remove(f"{RUN}/left.nojoints")
+    os.remove(f"{RUN}/left.nodata")
     run("start", "--dry")
 
     touch("left.break")
     wait(lambda: st()["state"] == "fault")
-    json.dump([[0] * 11, False], open(f"{RUN}/left.dry.json", "w"))
+    json.dump([[0] * 7, False], open(f"{RUN}/left.dry.json", "w"))
     os.remove(f"{RUN}/left.break")
     check("hand lost power: asks for homing", wait(lambda: st()["state"] == "connected") and "init" in st()["error"], st())
     check("grip works again after homing", run("init", "--side", "left")[0] == 0 and run("grip", "--fraction", "0.8")[0] == 0
           and st()["command"][0] == round(TABLE[0] * 0.8), st())
+    touch("right.break")
+    run("open", "--side", "right")
+    os.remove(f"{RUN}/right.break")
+    wait(lambda: st("right")["state"] == "holding")
 
     # console, driven through a pseudo-terminal
     master, slave = pty.openpty()
@@ -151,7 +173,12 @@ try:
     run("lift")
     code, out = run("lower")
     check("arms refuse to go down while the hands are closed", code == 1 and hands.ask_arms("status")["state"] == "holding", out)
-    check("open", run("open")[0] == 0 and all(max(st(s)["command"]) == 0 and st(s)["state"] == "ready" for s in BOTH))
+    check("open", run("open")[0] == 0 and all(st(s)["command"] == OPEN and st(s)["state"] == "ready" for s in BOTH))
+    run("relax")
+    touch("left.nodata")
+    check("connection lost while relaxed: noticed, asks for homing", wait(lambda: st()["state"] == "connected" and st()["error"], 8), st())
+    os.remove(f"{RUN}/left.nodata")
+    check("homing after that", run("init")[0] == 0)
     check("stop refused while the arms are up", run("stop")[0] == 1 and st()["state"] == "ready")
     check("stop refused while recording", "record" in run("stop")[1] and st()["state"] == "ready")
     code, out = run("record", "stop")
@@ -159,14 +186,14 @@ try:
     import csv
     folder = hands.REC_DIR + "/" + open(RUN + "/last_record").read().strip()
     meta = json.load(open(folder + "/meta.json"))
-    for name, hz, columns in (("robot", 100, 11 + 28 + 11 + 29 * 12), ("left_hand", 30, 7 + 22 + 26 + 15 + 981), ("right_hand", 30, 7 + 22 + 26 + 15 + 981)):
+    for name, hz, columns in (("robot", 100, 11 + 28 + 11 + 29 * 12), ("left_hand", 30, 7 + 11 + 28 + 5 + 15 + 981), ("right_hand", 30, 7 + 11 + 28 + 5 + 15 + 981)):
         rows = list(csv.reader(open(f"{folder}/{name}.csv")))
         times = [float(r[1]) for r in rows[1:]]
         rate = (len(times) - 1) / (times[-1] - times[0])
         check(f"{name}.csv: {columns} columns, {rate:.0f} per second", all(len(r) == columns for r in rows) and len(set(rows[0])) == columns
               and abs(rate - hz) < 0.1 * hz and meta["rows"][name] == len(times), (len(rows), len(rows[0]), rate, meta["rows"]))
     rows = list(csv.DictReader(open(folder + "/left_hand.csv")))
-    check("the record has the hand opening", {r["state"] for r in rows} >= {"holding", "moving", "ready"} and float(rows[0]["q_index_1"]) > 500 > 1 > float(rows[-1]["q_index_1"]))
+    check("the record has the hand opening", {r["state"] for r in rows} >= {"holding", "moving", "ready"} and float(rows[0]["motor1_pos"]) > 3000 > 1 > float(rows[-1]["motor1_pos"]))
     code, out = run("lower")
     check("arms go down", code == 0 and hands.ask_arms("status")["state"] == "off", out)
     code, out = run("stop")

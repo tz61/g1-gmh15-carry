@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Full flow in dry-run mode: no hands, no serial ports. About 30 s."""
+import json
+import os
+import pty
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+RUN = tempfile.mkdtemp(prefix="hands_test_")
+ENV = {**os.environ, "HANDS_RUN_DIR": RUN}
+sys.path.insert(0, ROOT)
+os.environ["HANDS_RUN_DIR"] = RUN
+import hands  # noqa: E402
+import handd  # noqa: E402
+
+CFG = hands.load_config()
+TABLE = [round(v) for v in handd.clip(CFG["poses"]["table"])]
+BOTH = ["left", "right"]
+failed = 0
+
+
+def check(name, cond, info=""):
+    global failed
+    failed += not cond
+    print(("ok    " if cond else "FAIL  ") + name + ("" if cond else f"   {info}"), flush=True)
+
+
+def run(*args):
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "hands.py"), *args], env=ENV, capture_output=True, text=True)
+    return r.returncode, r.stdout + r.stderr
+
+
+def st(side="left"):
+    return hands.ask(side, {"op": "status"})
+
+
+def wait(fn, timeout=6.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if fn():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def touch(name):
+    open(os.path.join(RUN, name), "w").close()
+
+
+try:
+    check("status says not running before start", "not running" in run("status")[1])
+    code, out = run("start", "--dry")
+    check("start", code == 0 and st()["state"] == st("right")["state"] == "connected", out)
+    check("start does not enable the motors", not json.load(open(f"{RUN}/left.dry.json"))[1] if os.path.exists(f"{RUN}/left.dry.json") else True)
+    code, out = run("grip")
+    check("grip refused before homing", code == 1 and "not homed" in out and st()["state"] == "connected", out)
+
+    check("home the left hand only", run("init", "--side", "left")[0] == 0 and st()["state"] == "ready")
+    code, out = run("grip")
+    check("one hand not ready: neither moves", code == 1 and st()["state"] == "ready" and max(st()["command"]) == 0, out)
+    check("home the right hand", run("init", "--side", "right")[0] == 0)
+
+    code, out = run("grip")
+    check("both hands reach the table pose", code == 0 and all(st(s)["command"] == TABLE and st(s)["state"] == "holding" for s in BOTH), out)
+    code, out = run("init")
+    check("homing refused while closed", code == 1 and st()["command"] == TABLE, out)
+    check("stop refused while closed", run("stop")[0] == 1 and st()["state"] == "holding")
+    check("also refused when sent straight to the controller", not hands.ask("left", {"op": "init"})["ok"] and not hands.ask("left", {"op": "stop"})["ok"])
+    bad = [{"op": "goto", "values": [1] * 3, "seconds": 1}, {"op": "goto", "values": [float("nan")] * 11, "seconds": 1},
+           {"op": "goto", "values": [0] * 11, "seconds": 0}, {"op": "goto", "values": TABLE, "fraction": 9, "seconds": 1}, {"op": "x"}]
+    check("invalid commands refused, no motion", not any(hands.ask("left", b)["ok"] for b in bad) and st()["command"] == TABLE)
+
+    touch("left.break")
+    check("loose cable: left hand reports a fault", wait(lambda: st()["state"] == "fault"), st())
+    check("right hand not affected", st("right")["state"] == "holding" and st("right")["command"] == TABLE)
+    check("open with one faulty hand: neither moves", run("open")[0] == 1 and st("right")["command"] == TABLE)
+    os.remove(f"{RUN}/left.break")
+    check("cable back: recovers by itself, same pose", wait(lambda: st()["state"] == "holding") and st()["command"] == TABLE, st())
+
+    def crash():      # holding something: measured angles are smaller than the command
+        os.kill(st()["pid"], signal.SIGKILL)
+        time.sleep(0.2)
+        json.dump([[v * 0.7 for v in TABLE], True], open(f"{RUN}/left.dry.json", "w"))
+
+    old = st()["pid"]
+    crash()
+    check("controller killed and restarted: same command, same grip", run("start", "--dry")[0] == 0 and st()["state"] == "holding"
+          and st()["command"] == TABLE and st()["pose"] == "table" and st()["pid"] != old, st())
+    crash()
+    touch("left.nojoints")
+    check("restart without joint readings does not let go", run("start", "--dry")[0] == 0 and st()["command"] == TABLE, st())
+    crash()
+    last = open(f"{RUN}/left.last.json").read()
+    os.remove(f"{RUN}/left.last.json")
+    code, out = run("start", "--dry")
+    check("nothing known about the pose: refuses to take over", code == 1 and "not taking over" in out
+          and json.load(open(f"{RUN}/left.dry.json"))[0][0] == TABLE[0] * 0.7, out)
+    open(f"{RUN}/left.last.json", "w").write(last)
+    os.remove(f"{RUN}/left.nojoints")
+    run("start", "--dry")
+
+    touch("left.break")
+    wait(lambda: st()["state"] == "fault")
+    json.dump([[0] * 11, False], open(f"{RUN}/left.dry.json", "w"))
+    os.remove(f"{RUN}/left.break")
+    check("hand lost power: asks for homing", wait(lambda: st()["state"] == "connected") and "init" in st()["error"], st())
+    check("grip works again after homing", run("init", "--side", "left")[0] == 0 and run("grip", "--fraction", "0.8")[0] == 0
+          and st()["command"][0] == round(TABLE[0] * 0.8), st())
+
+    # console, driven through a pseudo-terminal
+    master, slave = pty.openpty()
+    import fcntl, struct, termios
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
+    con = subprocess.Popen([sys.executable, os.path.join(ROOT, "hands.py")], env=ENV, stdin=slave, stdout=slave, stderr=slave,
+                           start_new_session=True)
+    os.close(slave)
+
+    def key(k, pause=0.5):
+        os.write(master, k.encode())
+        time.sleep(pause)
+        import select
+        while select.select([master], [], [], 0)[0]:
+            os.read(master, 65536)
+
+    time.sleep(0.8)
+    key("o"); key("x")
+    check("console: o then another key does not let go", st()["state"] == "holding" and st()["fraction"] == 0.8, st())
+    key("]", 1.2)
+    check("console: ] closes 5% more", abs(st()["fraction"] - 0.85) < 1e-6 and st("right")["fraction"] == st()["fraction"], st())
+    os.close(master)      # same as losing the network
+    con.wait(timeout=5)
+    check("hands keep holding after the console is cut off", st()["state"] == st("right")["state"] == "holding", st())
+
+    check("open", run("open")[0] == 0 and all(max(st(s)["command"]) == 0 and st(s)["state"] == "ready" for s in BOTH))
+    code, out = run("stop")
+    check("stop works when open, motors off", code == 0 and not json.load(open(f"{RUN}/left.dry.json"))[1]
+          and all(st(s)["state"] == "down" for s in BOTH), out)
+finally:
+    for s in BOTH:
+        pid = st(s).get("pid")
+        if pid:
+            os.kill(pid, signal.SIGKILL)
+print("\nall passed" if not failed else f"\n{failed} failed")
+sys.exit(bool(failed))

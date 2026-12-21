@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Control the hands on the G1 from the Mac. Same arguments as hands.py; without arguments: keyboard console.
+set -u
+. "$(dirname "$0")/find_host.sh"
+
+tty_flag=-T
+[ "${1:-console}" = console ] && tty_flag=-t
+remote="python3 ~/paxini_gmh15_ctrl/hands.py"
+for a in "$@"; do remote+=" $(printf %q "$a")"; done      # quoted again for the remote shell
+ssh "$tty_flag" "${opts[@]}" "unitree@$host" "$remote"
+code=$?
+[ $code -ne 255 ] || echo "Lost the connection to the G1. The hands stay as they are; run ./hands again to continue." >&2
+exit $code

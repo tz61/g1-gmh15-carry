@@ -1,0 +1,14 @@
+{
+  "speed": 300,
+  "current": 500,
+  "close_seconds": 3.0,
+  "open_seconds": 2.0,
+  "default_pose": "table",
+  "usb_id": {
+    "right": "0483:5740",
+    "left": "067b:23a3"
+  },
+  "poses": {
+    "table": [855, 256, 912, 285, 900, 264, 850, 242, 375, 228, 171]
+  }
+}

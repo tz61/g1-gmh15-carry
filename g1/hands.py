@@ -7,7 +7,7 @@
     hands.py grip [pose]       close and keep holding; default pose is in config.json
     hands.py open              let go
     hands.py raise             both arms to the low point, palms up under the table; from lift: back down to it
-    hands.py lift              from there 8 cm straight up; both hold until the next command, in R1+X or R1+Y mode
+    hands.py lift              from there 13 cm straight up; both hold until the next command, in R1+X or R1+Y mode
     hands.py lower             arms down to the sides, the stock controller has them again; hands must be open
     hands.py stop              with open hands and lowered arms: disable the motors and quit the controllers
     hands.py console           keyboard console (default)
@@ -215,7 +215,7 @@ def describe(r):
 
 
 KEYS = ["hands:  g grip   o open (then y if holding)   ] tighter   [ looser   i home (then y)",
-        "arms:   u low point   l lift 8 cm   d down to the sides (then y each)   q quit, everything stays as it is"]
+        "arms:   u low point   l lift 13 cm   d down to the sides (then y each)   q quit, everything stays as it is"]
 
 
 def console(sides, cfg):

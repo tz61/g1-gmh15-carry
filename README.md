@@ -43,7 +43,7 @@ On the Mac:
 mac/hands start    # connect, no motion
 mac/hands raise    # arms to the low point, palms up under the table; before init, the thumbs are next to the legs
 mac/hands init     # home both hands, fingers move; once after every hand power-up
-mac/hands lift     # 8 cm up from the low point; raise goes back down to it
+mac/hands lift     # 13 cm up from the low point; raise goes back down to it
 mac/hands lower    # arms down to the sides; hands must be open
 mac/hands          # console: g grip, o open, u low point, l lift, d down to the sides, q quit
 mac/hands stop     # when done: hands open, arms down

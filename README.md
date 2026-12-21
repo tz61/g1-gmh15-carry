@@ -41,13 +41,15 @@ On the Mac:
 
 ```bash
 mac/hands start    # connect, no motion
-mac/hands raise    # arms up, palms up; do this before init, the thumbs are next to the legs
+mac/hands raise    # arms to the low point, palms up under the table; before init, the thumbs are next to the legs
 mac/hands init     # home both hands, fingers move; once after every hand power-up
-mac/hands          # console: g grip, o then y open, u then y raise, d then y lower, q quit
+mac/hands lift     # 8 cm up from the low point; raise goes back down to it
+mac/hands lower    # arms down to the sides; hands must be open
+mac/hands          # console: g grip, o open, u low point, l lift, d down to the sides, q quit
 mac/hands stop     # when done: hands open, arms down
 ```
 
 Arms and hands keep their pose when the console is closed or the Mac disconnects. L2+B on the gamepad (damping) also
 releases the arms.
-Hand pose, current limit (grip force) and arm path are in `g1/config.json`; restart with `stop` and `start` after changing
+Hand pose, current limit (grip force), arm path and lift point are in `g1/config.json`; restart with `stop` and `start` after changing
 the limit.

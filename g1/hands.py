@@ -7,6 +7,7 @@
     hands.py grip              close to the saved grasp and keep holding (grasp is the same command)
     hands.py open              let go
     hands.py relax             motors off, hands open: shape the fingers by hand into the grasp you want
+    hands.py relax --empty     the same from the closed grasp, to adjust it; whatever is in the hands drops
     hands.py save              store that shape as the grasp and hold it; each hand has its own (grasp.json)
     hands.py raise             both arms to the low point, palms up under the table; from lift: back down to it
     hands.py lift              from there 13 cm straight up; both hold until the next command, in R1+X or R1+Y mode
@@ -97,8 +98,12 @@ def load_grasp():
         return {}
 
 
-def do_relax(sides):
-    return act(sides, {"op": "relax"}, ("ready", "relaxed"))
+def do_relax(sides, empty=False):
+    closed = [s for s in sides if ask(s, {"op": "status"})["state"] in ("holding", "moving")]
+    if closed and not empty:
+        return False, (f"nothing done. Closed: {', '.join(closed)}. Relaxing drops whatever is in the hand. "
+                       "Run open first, or if the hands are empty and you want to keep the shape: relax --empty")
+    return act(sides, {"op": "relax", "empty": empty}, ("ready", "relaxed", "holding") if empty else ("ready", "relaxed"))
 
 
 def do_save(sides):
@@ -465,6 +470,7 @@ def main():
     ap.add_argument("pose", nargs="?", help="start or stop, for record")
     ap.add_argument("name", nargs="?", default="", help="name for record start")
     ap.add_argument("--side", choices=["left", "right", "both"], default="both")
+    ap.add_argument("--empty", action="store_true", help="relax from the grasp and keep its shape; only with empty hands")
     ap.add_argument("--fraction", type=float, default=1.0)
     ap.add_argument("--dry", action="store_true", help="start without hardware")
     ap.add_argument("--json", action="store_true", help="print the status as JSON")
@@ -499,7 +505,7 @@ def main():
     elif args.cmd in ("grip", "grasp"):
         ok, why = do_grip(sides, cfg, args.fraction)
     elif args.cmd == "relax":
-        ok, why = do_relax(sides)
+        ok, why = do_relax(sides, args.empty)
     elif args.cmd == "save":
         ok, why = do_save(sides)
     elif args.cmd == "open":

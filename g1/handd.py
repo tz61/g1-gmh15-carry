@@ -419,12 +419,13 @@ class Controller:
         self.on, self.fails, self.error = True, 0, None
         self.save_last()
 
-    def do_relax(self, _):
+    def do_relax(self, req):
         """Motors off, so that the fingers can be shaped by hand. The position is still tracked."""
         if not self.homed:
             raise RuntimeError("not homed, run init first")
-        if self.closed():
+        if self.closed() and not req.get("empty"):
             raise RuntimeError("hand is closed, relaxing would let go. Run open first")
+        self.plan = []
         if self.on:
             self.hand.disable()
             self.on = False

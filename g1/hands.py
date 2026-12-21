@@ -140,12 +140,16 @@ def do_init(sides):
 
 
 def do_stop(sides):
+    up = [s for s in sides if ask(s, {"op": "status"})["state"] != "down"]
+    if up:                                     # check the hands before stopping anything
+        ok, why = act(up, {"op": "status"}, ("connected", "ready"))
+        if not ok:
+            return ok, why
     if len(sides) == 2:
         arms = ask_arms("quit")
         if not arms["ok"] and arms["state"] != "down":
             return False, arms["why"]
-    up = [s for s in sides if ask(s, {"op": "status"})["state"] != "down"]
-    return act(up, {"op": "stop"}, ("connected", "ready")) if up else (True, "was not running")
+    return act(up, {"op": "stop"}, ("connected", "ready")) if up else (True, "")
 
 
 def do_start(sides, dry=False):
@@ -318,6 +322,11 @@ def main():
             print(f"--- {s}\n{log_tail(s)}", end="")
         return
     ok, why = True, ""
+    before = {}
+    if args.cmd == "stop":
+        before = {r["side"]: r["state"] for r in ask_all(sides, {"op": "status"})}
+        if len(sides) == 2:
+            before["arms"] = ask_arms("status")["state"]
     if args.cmd == "start":
         ok, why = do_start(sides, args.dry)
     elif args.cmd == "init":
@@ -333,6 +342,10 @@ def main():
             ok, why = (False, r["error"]) if r.get("error") else (True, "")
     elif args.cmd == "stop":
         ok, why = do_stop(sides)
+        if ok:
+            for name, state in before.items():
+                print(f"{NAME.get(name, 'ARMS '):5s}  {'was not running' if state == 'down' else 'stopped'}")
+            return
     if ok and args.cmd in ("init", "grip", "open"):
         wait_settled(sides)
     replies = ask_all(sides, {"op": "status"})

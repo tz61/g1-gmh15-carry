@@ -68,7 +68,8 @@ try:
     check("both hands reach the table pose", code == 0 and all(st(s)["command"] == TABLE and st(s)["state"] == "holding" for s in BOTH), out)
     code, out = run("init")
     check("homing refused while closed", code == 1 and st()["command"] == TABLE, out)
-    check("stop refused while closed", run("stop")[0] == 1 and st()["state"] == "holding")
+    check("stop refused while closed, arm controller included", run("stop")[0] == 1 and st()["state"] == "holding"
+          and hands.ask_arms("status")["state"] == "off")
     check("also refused when sent straight to the controller", not hands.ask("left", {"op": "init"})["ok"] and not hands.ask("left", {"op": "stop"})["ok"])
     bad = [{"op": "goto", "values": [1] * 3, "seconds": 1}, {"op": "goto", "values": [float("nan")] * 11, "seconds": 1},
            {"op": "goto", "values": [0] * 11, "seconds": 0}, {"op": "goto", "values": TABLE, "fraction": 9, "seconds": 1}, {"op": "x"}]
@@ -152,6 +153,8 @@ try:
     code, out = run("lower")
     check("arms go down", code == 0 and hands.ask_arms("status")["state"] == "off", out)
     code, out = run("stop")
+    check("stop says what it stopped", out.count("stopped") == 3, out)
+    check("a second stop says nothing was running", run("stop")[1].count("was not running") == 3)
     check("stop works when open, motors off", code == 0 and not json.load(open(f"{RUN}/left.dry.json"))[1]
           and all(st(s)["state"] == "down" for s in BOTH), out)
 finally:

@@ -145,9 +145,17 @@ def recording():
         return None
 
 
-def count_rows(path):
-    with open(path, "rb") as f:
-        return max(0, sum(chunk.count(b"\n") for chunk in iter(lambda: f.read(1 << 20), b"")) - 1)
+def measure(path):
+    """Rows of a recorded file and the seconds between its first and last row (column mono)."""
+    rows, first, last = 0, None, None
+    with open(path) as f:
+        next(f, None)
+        for line in f:
+            if line.endswith("\n"):
+                rows += 1
+                last = line
+                first = first or line
+    return rows, float(last.split(",", 2)[1]) - float(first.split(",", 2)[1]) if rows > 1 else 0.0
 
 
 def do_record_start(cfg, name="", dry=False):
@@ -194,12 +202,13 @@ def do_record_stop():
         return False, "not recording"
     replies = {s: ask(s, {"op": "record_stop"}) for s in r["sides"]}
     os.kill(r["pid"], signal.SIGTERM)
-    seconds, end = time.time() - r["start"], time.monotonic() + 5
+    end = time.monotonic() + 5
     while alive(r["pid"]) and time.monotonic() < end:
         time.sleep(0.05)
     os.remove(os.path.join(RUN_DIR, "record.json"))
     folder = r["dir"]
-    rows = {n: count_rows(f"{folder}/{n}.csv") for n in ["robot"] + [f"{s}_hand" for s in r["sides"]]}
+    found = {n: measure(f"{folder}/{n}.csv") for n in ["robot"] + [f"{s}_hand" for s in r["sides"]]}
+    rows, seconds = {n: k for n, (k, _) in found.items()}, found["robot"][1]
     with open(folder + "/meta.json") as f:
         meta = json.load(f)
     meta.update(stop=time.strftime("%F %T %z"), seconds=round(seconds, 1), rows=rows, missed={s: x.get("missed") for s, x in replies.items()})
@@ -209,8 +218,8 @@ def do_record_stop():
         f.write(os.path.basename(folder) + "\n")
     size = sum(e.stat().st_size for e in os.scandir(folder)) / 1e6
     print(f"recorded {seconds:.1f} s, {size:.1f} MB: {folder}")
-    for n, k in rows.items():
-        print(f"  {n + '.csv':15s} {k} rows, {k / max(seconds, 0.1):.0f} per second")
+    for n, (k, t) in found.items():
+        print(f"  {n + '.csv':15s} {k} rows, {(k - 1) / t if t else 0:.0f} per second")
     return True, ""
 
 

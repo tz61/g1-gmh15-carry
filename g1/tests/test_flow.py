@@ -155,7 +155,7 @@ try:
     check("stop refused while the arms are up", run("stop")[0] == 1 and st()["state"] == "ready")
     check("stop refused while recording", "record" in run("stop")[1] and st()["state"] == "ready")
     code, out = run("record", "stop")
-    check("record stops", code == 0 and "REC" not in run("status")[1], out)
+    check("record stops, right rates printed", out.count(" 30 per second") == 2 and " 100 per second" in out and code == 0 and "REC" not in run("status")[1], out)
     import csv
     folder = hands.REC_DIR + "/" + open(RUN + "/last_record").read().strip()
     meta = json.load(open(folder + "/meta.json"))

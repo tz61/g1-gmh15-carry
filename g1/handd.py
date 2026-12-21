@@ -7,7 +7,7 @@ This process keeps the pose, whoever sends commands: the hand holds when the Mac
 The hand has 7 motors for its 11 joints (one per finger, three for the thumb), so poses are motor positions.
 
 States:
-    connected  connected, motors off, not homed (run init after every hand power-up)
+    connected  connected, motors off, zero not known (run init after every hand power-up)
     ready      homed, motors on, hand open
     relaxed    homed, motors off: the fingers can be shaped by hand and saved as the grasp
     moving     on the way to a pose
@@ -41,7 +41,7 @@ TAXELS = (50, 50, 50, 50, 127)      # sensing points per finger, in the order th
 FAIL_LIMIT = 15        # consecutive failures (about 0.5 s) before "fault"
 M = 7                  # motors: index, middle, ring, pinky, thumb swing, thumb, thumb tip
 MOTOR_MAX = (6500, 6500, 6500, 6500, 9600, 8700, 12000)     # about full travel, measured by moving the fingers
-OPEN_MOTORS = [0.0, 0.0, 0.0, 0.0, 4800.0, 0.0, 0.0]        # open hand; init replaces it with the measured one
+OPEN_MOTORS = [0.0, 0.0, 0.0, 0.0, 5000.0, 0.0, 0.0]        # open hand; init replaces it with the measured one
 CLOSED_EPS = 330.0     # a finger or thumb motor this far from open: the hand may be holding something (5 % of the travel)
 
 
@@ -57,6 +57,28 @@ def clip(values):
     if not all(math.isfinite(v) for v in out):
         raise ValueError("pose contains an invalid number")
     return [min(max(v, lo), hi) for v, lo, hi in zip(out, LO, HI)]
+
+
+# Motor position against joint angle, measured by moving a finger by hand with the motors off: first joint, second joint.
+FIRST = ((0, 0), (60, 60), (132, 450), (201, 960), (268, 1420), (337, 1880), (417, 2450), (554, 3450), (702, 4550), (838, 5540), (1000, 6500))
+SECOND = ((0, 0), (91, 148), (179, 316), (349, 742), (421, 968), (509, 1288), (584, 1598), (865, 3333), (1000, 4200))
+
+
+def interpolate(table, x):
+    for (x0, y0), (x1, y1) in zip(table, table[1:]):
+        if x <= x1:
+            return y0 + (y1 - y0) * (max(x, x0) - x0) / (x1 - x0)
+    return table[-1][1]
+
+
+def zero_fits(motors, joints):
+    """Whether the motor positions agree with the joint angles. The joint sensors are absolute, the motors count from
+    where they were at power-up, so they agree only if the zero from homing (or a power-up in the home pose) is valid."""
+    for k in range(4):
+        second = interpolate(SECOND, joints[2 * k + 1])
+        if abs(motors[k] - interpolate(FIRST, joints[2 * k]) - second) > 350 + second / 2:
+            return False
+    return abs(motors[4] - 9.8 * (joints[8] + 500)) < 450 and abs(motors[5] - 8.9 * joints[9]) < 450 and abs(motors[6] - 11.2 * joints[10]) < 700
 
 
 def clip_motors(values):
@@ -119,12 +141,32 @@ class RealHand:
         if h.isMotorEnabled(a) and not h.disableMotor(a):
             raise RuntimeError("could not disable the motors")
         if h.initMotorPosition(a) != 1:
-            raise RuntimeError("homing failed (initMotorPosition)")
+            self.unstick()
+            raise RuntimeError("homing failed (initMotorPosition), motors released")
         h.clearFaultCode(a)
         time.sleep(0.5)
         status, faults = self.health()
         if status != 1:
             raise RuntimeError(f"status {status} after homing (1 is normal), faults {faults}")
+
+    def unstick(self):
+        """A failed homing leaves one motor pushing at full current, and disabling does not stop it. Commanding the
+        present position and then disabling does."""
+        h, a = self.h, self.addr
+        here = clip_motors(self.motors())
+        h.setMotorControlMode(a, self.ControlMode.POSITION_CONTROL_MODE)
+        h.enableMotor(a)
+        for _ in range(20):
+            self.command(here)
+            time.sleep(0.05)
+        h.disableMotor(a)
+
+    def zero_known(self):
+        try:
+            joints = self.joints()
+            return bool(joints) and self.health()[0] == 1 and zero_fits(self.motors(), joints)
+        except Exception:
+            return False
 
     def _limits(self, cfg, attr):
         return [int(getattr(cfg, f"motor{i}_{attr}")) for i in range(1, 8)]
@@ -208,8 +250,8 @@ class RealHand:
 
 
 class DryHand:
-    """Stand-in without hardware. Files in run/ simulate faults: <side>.break, <side>.nodata; and fingers shaped by
-    hand while the motors are off: <side>.shape with 7 motor positions."""
+    """Stand-in without hardware. Files in run/ simulate faults: <side>.break, <side>.nodata, <side>.homefail; a valid
+    zero: <side>.zero; and fingers shaped by hand while the motors are off: <side>.shape with 7 motor positions."""
     port, link, serial = "dry", "DRY", "DRY"
 
     def __init__(self, side, port=None):
@@ -234,6 +276,8 @@ class DryHand:
 
     def home(self):
         time.sleep(0.3)
+        if os.path.exists(self.break_file.replace(".break", ".homefail")):
+            raise RuntimeError("(dry run) homing failed")
         self.m, self.on = [0.0] * M, False
         self._save()
 
@@ -244,6 +288,9 @@ class DryHand:
     def disable(self):
         self.on = False
         self._save()
+
+    def zero_known(self):
+        return os.path.exists(self.break_file.replace(".break", ".zero"))
 
     def go_open(self):
         self.m = list(OPEN_MOTORS)
@@ -286,7 +333,8 @@ class Controller:
         self.plan, self.fails, self.error = [], 0, None
         self.pose, self.fraction = None, 0.0
         self.running, self.measured = True, {}
-        self.on = self.homed = hand.enabled()
+        self.on = hand.enabled()
+        self.homed = self.on or hand.zero_known()
         self.cmd, self.open = list(OPEN_MOTORS), list(OPEN_MOTORS)
         if self.on:
             # The previous process died with the motors on: keep sending its last command. Not the measured
@@ -348,7 +396,15 @@ class Controller:
             raise RuntimeError("hand is closed, homing would let go. Run open first")
         self.plan, self.on, self.homed = [], False, False
         self.forget_last()
-        self.hand.home()
+        if self.hand.zero_known():
+            print("zero still valid, homing skipped", flush=True)
+        else:
+            try:
+                self.hand.home()
+            except RuntimeError:
+                if not self.hand.zero_known():
+                    raise
+                print("homing failed, but the zero is valid", flush=True)
         self.hand.enable(self.cfg["speed"], self.cfg["current"])
         self.open = self.hand.go_open()
         self.cmd = list(self.open)
@@ -470,6 +526,9 @@ class Controller:
             if self.hand.enabled():
                 self.fails, self.error = 0, None
                 print("reconnected, motors still on, keep holding", flush=True)
+            elif self.homed and not self.on and self.hand.zero_known():
+                self.fails, self.error = 0, None
+                print("reconnected, still relaxed", flush=True)
             else:
                 self.on, self.homed, self.fails = False, False, 0
                 self.forget_last()
